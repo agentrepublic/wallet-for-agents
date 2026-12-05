@@ -1,0 +1,187 @@
+name: Release
+
+# A manual run builds, checks and attests the binaries but creates no release.
+# A pushed tag v<version> does the same and then creates the GitHub release;
+# a tag with "-rc." creates a pre-release.
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    # Also sets -e and -o pipefail.
+    shell: bash
+
+env:
+  RUST_VERSION: "1.100.1"
+  REPOSITORY: agentrepublic/wallet-for-agents
+
+jobs:
+  build:
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            os: macos-15
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the musl C compiler
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends musl-tools
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target "$TARGET"
+          rustup default "$RUST_VERSION"
+      - name: Check that the tag matches the package version
+        if: github.event_name == 'push'
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[0].version')
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match package version $version"
+            exit 1
+          fi
+      - name: Build
+        env:
+          # musl-tools ships only musl-gcc; for aarch64 the cc crate would look
+          # for aarch64-linux-musl-gcc. Both targets name the compiler explicitly.
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+        run: cargo build --locked --release --target "$TARGET"
+      - name: Run the binary
+        run: |
+          mkdir dist
+          file="dist/wallet-for-agents-$TARGET"
+          cp "target/$TARGET/release/wallet-for-agents" "$file"
+          out=$("$file" version)
+          echo "$out"
+          jq -e --arg target "$TARGET" --arg commit "$GITHUB_SHA" \
+            '.ok == true and .data.target == $target and .data.commit == $commit' <<<"$out"
+          echo "size in bytes: $(wc -c <"$file")"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binary-${{ matrix.target }}
+          path: dist/wallet-for-agents-${{ matrix.target }}
+          if-no-files-found: error
+
+  attest:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: binary-*
+          path: dist
+          merge-multiple: true
+      - name: Write SHA256SUMS
+        working-directory: dist
+        run: |
+          sha256sum wallet-for-agents-* >SHA256SUMS
+          cat SHA256SUMS
+          test "$(wc -l <SHA256SUMS)" -eq 3
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        id: attest
+        with:
+          subject-path: |
+            dist/wallet-for-agents-x86_64-unknown-linux-musl
+            dist/wallet-for-agents-aarch64-unknown-linux-musl
+            dist/wallet-for-agents-aarch64-apple-darwin
+      - name: Keep the attestation next to the binaries
+        env:
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: cp "$BUNDLE" dist/wallet-for-agents.sigstore.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: dist/
+          if-no-files-found: error
+
+  verify:
+    needs: attest
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+      - name: Check the checksums
+        working-directory: release
+        run: |
+          ls -l
+          sha256sum -c SHA256SUMS
+      - name: Verify the attestation without a GitHub login
+        working-directory: release
+        run: |
+          unset GH_TOKEN GITHUB_TOKEN
+          if gh auth status; then
+            echo "::error::gh is logged in; this check must run without a login"
+            exit 1
+          fi
+          for file in wallet-for-agents-*; do
+            gh attestation verify "$file" --repo "$REPOSITORY" --bundle wallet-for-agents.sigstore.json
+          done
+          # Control: a changed file must fail the same check.
+          cp wallet-for-agents-x86_64-unknown-linux-musl "$RUNNER_TEMP/changed"
+          printf 'x' >>"$RUNNER_TEMP/changed"
+          if gh attestation verify "$RUNNER_TEMP/changed" --repo "$REPOSITORY" --bundle wallet-for-agents.sigstore.json; then
+            echo "::error::a changed file passed the attestation check"
+            exit 1
+          fi
+      - name: Run the Linux x64 binary in an empty container
+        working-directory: release
+        run: |
+          chmod +x wallet-for-agents-x86_64-unknown-linux-musl
+          docker build --tag wallet-for-agents-scratch --file - . <<'EOF'
+          FROM scratch
+          COPY wallet-for-agents-x86_64-unknown-linux-musl /wallet-for-agents
+          ENTRYPOINT ["/wallet-for-agents"]
+          EOF
+          out=$(docker run --rm --network none wallet-for-agents-scratch version)
+          echo "$out"
+          jq -e '.ok == true and .data.target == "x86_64-unknown-linux-musl"' <<<"$out"
+
+  release:
+    needs: verify
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          prerelease=()
+          case "$GITHUB_REF_NAME" in
+            *-rc.*) prerelease=(--prerelease) ;;
+          esac
+          gh release create "$GITHUB_REF_NAME" release/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "$GITHUB_REF_NAME" \
+            --notes "" \
+            "${prerelease[@]}"
