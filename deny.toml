@@ -1,0 +1,10 @@
+# Configuration of `cargo deny check`, which CI runs on every change.
+
+[licenses]
+# Licenses that a dependency may use.
+allow = ["MIT", "Apache-2.0", "Unicode-3.0"]
+
+[sources]
+# Dependencies come only from crates.io.
+unknown-registry = "deny"
+unknown-git = "deny"
