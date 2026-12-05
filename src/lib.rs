@@ -19,6 +19,6 @@ pub mod build_info {
     /// did not run in a Git checkout of this package (for example, from
     /// crates.io).
     pub fn commit() -> Option<&'static str> {
-        (!COMMIT.is_empty()).then_some(COMMIT)
+        return (!COMMIT.is_empty()).then_some(COMMIT);
     }
 }

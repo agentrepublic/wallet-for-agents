@@ -57,7 +57,7 @@ fn call_without_arguments_points_to_schema() {
     let call = run::<[&str; 0], &str>([]);
     let error = call.error();
     assert_eq!(error["code"], "USAGE");
-    assert_eq!(error["hint"], "run: wallet-for-agents schema");
+    assert_eq!(error["hint"], "run: wallet-for-agents --help");
 }
 
 #[test]
