@@ -26,22 +26,37 @@ fn git_commit(dir: &Path) -> Option<String> {
     if Path::new(&top).canonicalize().ok()? != dir.canonicalize().ok()? {
         return None;
     }
-    let mut watched = vec!["HEAD".to_owned(), "packed-refs".to_owned()];
-    if let Some(branch_ref) = git(dir, &["symbolic-ref", "-q", "HEAD"]) {
-        watched.push(branch_ref);
-    }
-    for name in watched {
-        if let Some(path) = git(
-            dir,
-            &["rev-parse", "--path-format=absolute", "--git-path", &name],
-        ) && Path::new(&path).exists()
+    for name in ["HEAD", "packed-refs"] {
+        if let Some(path) = git_path(dir, name)
+            && path.exists()
         {
-            println!("cargo:rerun-if-changed={path}");
+            println!("cargo:rerun-if-changed={}", path.display());
         }
+    }
+    // A packed branch ref has no file of its own until the next commit on the
+    // branch writes one. Watching the nearest existing directory of the ref
+    // under `refs` notices that file when it appears.
+    if let Some(branch_ref) = git(dir, &["symbolic-ref", "-q", "HEAD"])
+        && let Some(path) = git_path(dir, &branch_ref)
+        && let Some(refs) = git_path(dir, "refs")
+        && let Some(existing) = path
+            .ancestors()
+            .find(|candidate| candidate.starts_with(&refs) && candidate.exists())
+    {
+        println!("cargo:rerun-if-changed={}", existing.display());
     }
     let commit = git(dir, &["rev-parse", "--verify", "HEAD^{commit}"])?;
     let is_hash = commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit());
     is_hash.then_some(commit)
+}
+
+/// The absolute path of `name` inside the Git directory of `dir`.
+fn git_path(dir: &Path, name: &str) -> Option<PathBuf> {
+    git(
+        dir,
+        &["rev-parse", "--path-format=absolute", "--git-path", name],
+    )
+    .map(PathBuf::from)
 }
 
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
