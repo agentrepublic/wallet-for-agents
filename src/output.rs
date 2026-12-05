@@ -307,8 +307,12 @@ mod tests {
             ("USD\u{20AE}0", Some("USD\u{20AE}0")),
             ("USD\nC", None),
             ("US\u{7}DC", None),
+            // A control character outside ASCII (NEXT LINE).
+            ("USD\u{85}C", None),
             (&"A".repeat(32), Some(&"A".repeat(32))),
             (&"A".repeat(33), None),
+            // The limit counts characters, not bytes: 11 characters, 33 bytes.
+            (&"\u{20AE}".repeat(11), Some(&"\u{20AE}".repeat(11))),
         ];
         for (input, expected) in cases {
             assert_eq!(token_symbol(input).as_deref(), *expected, "input {input:?}");
@@ -335,6 +339,10 @@ mod tests {
             (format!("http://[::1]:8545/{key}"), "http://[::1]"),
             (
                 format!("https://rpc.example.org#{key}"),
+                "https://rpc.example.org",
+            ),
+            (
+                format!("https://rpc.example.org?auth={key}"),
                 "https://rpc.example.org",
             ),
         ];
