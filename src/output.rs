@@ -1,0 +1,362 @@
+//! The response envelope, error and warning codes, and helpers that make
+//! text from outside the program safe to print.
+//!
+//! Every call prints exactly one envelope to stdout:
+//!
+//! ```json
+//! {"ok": true, "data": {}, "warnings": []}
+//! {"ok": false, "error": {"code": "USAGE", "message": "...", "hint": "...", "retryable": false, "details": {}}, "warnings": []}
+//! ```
+
+// A wildcard arm would let a new code skip a decision, for example whether
+// it is retryable. These lints make every match on a code list each variant.
+#![deny(
+    clippy::wildcard_enum_match_arm,
+    clippy::match_wildcard_for_single_variants
+)]
+
+use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use serde::Serialize;
+use serde_json::{Map, Value};
+
+/// Defines a code enum and its complete list from one variant list, so that
+/// a code cannot exist without being listed.
+macro_rules! code_list {
+    ($(#[$meta:meta])* pub enum $name:ident { $($variant:ident),* $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+        #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+        pub enum $name {
+            $($variant),*
+        }
+
+        impl $name {
+            /// Every code of this kind, in declaration order.
+            pub const ALL: &'static [$name] = &[$($name::$variant),*];
+        }
+    };
+}
+
+code_list! {
+    /// The code of a failed call. Agents branch on this value.
+    pub enum ErrorCode {
+        Usage,
+        Internal,
+    }
+}
+
+code_list! {
+    /// The code of a warning attached to a response.
+    pub enum WarningCode {}
+}
+
+impl ErrorCode {
+    /// Whether the same command, unchanged, can succeed later.
+    pub const fn retryable(self) -> bool {
+        match self {
+            ErrorCode::Usage | ErrorCode::Internal => false,
+        }
+    }
+}
+
+/// A warning attached to a response.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Warning {
+    pub code: WarningCode,
+    pub message: String,
+}
+
+/// The error part of a failed response.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Failure {
+    pub code: ErrorCode,
+    pub message: String,
+    pub hint: String,
+    pub details: Map<String, Value>,
+}
+
+impl Failure {
+    pub fn new(code: ErrorCode, message: impl Into<String>, hint: impl Into<String>) -> Self {
+        Failure {
+            code,
+            message: message.into(),
+            hint: hint.into(),
+            details: Map::new(),
+        }
+    }
+}
+
+/// The result of one call, before it is printed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Response {
+    pub result: Result<Value, Failure>,
+    pub warnings: Vec<Warning>,
+}
+
+impl Response {
+    pub fn success(data: Value) -> Self {
+        Response {
+            result: Ok(data),
+            warnings: Vec::new(),
+        }
+    }
+
+    pub fn failure(failure: Failure) -> Self {
+        Response {
+            result: Err(failure),
+            warnings: Vec::new(),
+        }
+    }
+
+    pub fn is_ok(&self) -> bool {
+        self.result.is_ok()
+    }
+
+    /// The envelope to print for this response.
+    pub fn envelope(&self) -> impl Serialize + '_ {
+        match &self.result {
+            Ok(data) => Envelope::Success {
+                ok: true,
+                data,
+                warnings: &self.warnings,
+            },
+            Err(failure) => Envelope::Failure {
+                ok: false,
+                error: ErrorBody {
+                    code: failure.code,
+                    message: &failure.message,
+                    hint: &failure.hint,
+                    retryable: failure.code.retryable(),
+                    details: &failure.details,
+                },
+                warnings: &self.warnings,
+            },
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Envelope<'a> {
+    Success {
+        ok: bool,
+        data: &'a Value,
+        warnings: &'a [Warning],
+    },
+    Failure {
+        ok: bool,
+        error: ErrorBody<'a>,
+        warnings: &'a [Warning],
+    },
+}
+
+#[derive(Serialize)]
+struct ErrorBody<'a> {
+    code: ErrorCode,
+    message: &'a str,
+    hint: &'a str,
+    retryable: bool,
+    details: &'a Map<String, Value>,
+}
+
+/// Set once an envelope starts going to stdout, so that a later failure does
+/// not print a second one.
+static PRINTED: AtomicBool = AtomicBool::new(false);
+
+/// Prints the envelope of `response` to stdout as one line of JSON.
+///
+/// Prints nothing if an envelope was already printed by this process.
+pub fn print(response: &Response) -> io::Result<()> {
+    if PRINTED.swap(true, Ordering::SeqCst) {
+        return Ok(());
+    }
+    let mut stdout = io::stdout().lock();
+    serde_json::to_writer(&mut stdout, &response.envelope())?;
+    stdout.write_all(b"\n")?;
+    stdout.flush()
+}
+
+/// Makes a panic produce an `INTERNAL` envelope when nothing was printed yet.
+///
+/// The panic report goes to stderr. The process then exits with a non-zero
+/// code, also when the build aborts on panic.
+pub fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        default_hook(info);
+        let failure = Failure::new(ErrorCode::Internal, "the program failed unexpectedly", "");
+        // The process is about to exit; there is nowhere to report a failed write.
+        let _ = print(&Response::failure(failure));
+        std::process::exit(1);
+    }));
+}
+
+/// The longest node message, in characters, that a response may contain.
+pub const NODE_MESSAGE_MAX_CHARS: usize = 300;
+
+/// The longest token symbol, in characters, that a response may contain.
+pub const TOKEN_SYMBOL_MAX_CHARS: usize = 32;
+
+/// Returns a message received from a node, cut to the length a response may
+/// contain. The result is meant only for a JSON string value.
+pub fn node_message(text: &str) -> String {
+    text.chars().take(NODE_MESSAGE_MAX_CHARS).collect()
+}
+
+/// Returns a token symbol as it may appear in a response, or `None` when the
+/// symbol is too long or contains a control character.
+pub fn token_symbol(text: &str) -> Option<String> {
+    let too_long = text.chars().count() > TOKEN_SYMBOL_MAX_CHARS;
+    if too_long || text.chars().any(char::is_control) {
+        None
+    } else {
+        Some(text.to_owned())
+    }
+}
+
+/// Returns the scheme and host of an RPC URL, which is all a response or a
+/// log may show of it: the path, the query and the user part often carry an
+/// access key. Returns `None` when the text is not an `http` or `https` URL
+/// with a host.
+pub fn rpc_endpoint_for_display(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let host_and_port = match authority.rfind('@') {
+        Some(at) => &authority[at + 1..],
+        None => authority,
+    };
+    let host = if host_and_port.starts_with('[') {
+        let close = host_and_port.find(']')?;
+        &host_and_port[..=close]
+    } else {
+        host_and_port.split(':').next().unwrap_or_default()
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some(format!("{scheme}://{host}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn to_json(response: &Response) -> Value {
+        serde_json::to_value(response.envelope()).unwrap()
+    }
+
+    #[test]
+    fn success_envelope_has_the_documented_shape() {
+        let response = Response::success(json!({"version": "1"}));
+        assert_eq!(
+            to_json(&response),
+            json!({"ok": true, "data": {"version": "1"}, "warnings": []})
+        );
+    }
+
+    #[test]
+    fn failure_envelope_has_the_documented_shape() {
+        let response = Response::failure(Failure::new(ErrorCode::Usage, "bad flag", "run: x"));
+        assert_eq!(
+            to_json(&response),
+            json!({
+                "ok": false,
+                "error": {
+                    "code": "USAGE",
+                    "message": "bad flag",
+                    "hint": "run: x",
+                    "retryable": false,
+                    "details": {}
+                },
+                "warnings": []
+            })
+        );
+    }
+
+    #[test]
+    fn node_message_is_cut_to_300_characters() {
+        // A two-byte character, so that a cut by bytes would give another length.
+        let long = "\u{e9}".repeat(NODE_MESSAGE_MAX_CHARS + 1);
+        assert_eq!(node_message(&long).chars().count(), 300);
+        assert_eq!(node_message("short"), "short");
+    }
+
+    #[test]
+    fn node_message_with_quotes_and_newlines_stays_inside_one_json_string() {
+        let hostile = "x\"}, \"ok\": true\n{\"injected\": 1}";
+        let response = Response::success(json!({ "node_message": node_message(hostile) }));
+        let printed = serde_json::to_string(&to_json(&response)).unwrap();
+        assert!(!printed.contains('\n'));
+        let parsed: Value = serde_json::from_str(&printed).unwrap();
+        assert_eq!(parsed["data"]["node_message"], json!(hostile));
+        assert_eq!(parsed.as_object().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn token_symbol_rules() {
+        let cases: &[(&str, Option<&str>)] = &[
+            ("USDC", Some("USDC")),
+            ("USD\u{20AE}0", Some("USD\u{20AE}0")),
+            ("USD\nC", None),
+            ("US\u{7}DC", None),
+            (&"A".repeat(32), Some(&"A".repeat(32))),
+            (&"A".repeat(33), None),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(token_symbol(input).as_deref(), *expected, "input {input:?}");
+        }
+    }
+
+    #[test]
+    fn rpc_endpoint_shows_only_scheme_and_host() {
+        let key = "k3y0nly4test";
+        let cases = [
+            (
+                format!("https://rpc.example.org/v2/{key}"),
+                "https://rpc.example.org",
+            ),
+            (
+                format!("https://rpc.example.org/?auth={key}"),
+                "https://rpc.example.org",
+            ),
+            (
+                format!("https://user:{key}@rpc.example.org/"),
+                "https://rpc.example.org",
+            ),
+            (format!("HTTP://{key}@127.0.0.1:8545"), "http://127.0.0.1"),
+            (format!("http://[::1]:8545/{key}"), "http://[::1]"),
+            (
+                format!("https://rpc.example.org#{key}"),
+                "https://rpc.example.org",
+            ),
+        ];
+        for (url, expected) in &cases {
+            // Control: the input carries the key, so its absence below means something.
+            assert!(url.contains(key), "{url}");
+            let shown = rpc_endpoint_for_display(url).unwrap();
+            assert_eq!(shown, *expected);
+            assert!(!shown.contains(key), "{shown}");
+        }
+    }
+
+    #[test]
+    fn rpc_endpoint_rejects_other_schemes_and_missing_hosts() {
+        for url in [
+            "ws://rpc.example.org",
+            "rpc.example.org",
+            "https://",
+            "https:///path",
+            "http://user@",
+        ] {
+            assert_eq!(rpc_endpoint_for_display(url), None, "{url}");
+        }
+    }
+}
