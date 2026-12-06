@@ -17,6 +17,7 @@ use crate::erc20::{self, Asset, TokenError};
 use crate::keys::{self, KeyError, Wallet};
 use crate::output::{self, ErrorCode, Failure, Response, Warning, WarningCode};
 use crate::rpc::{Client, RpcError};
+use crate::sends;
 use crate::tx::{self, BudgetError, Status};
 
 const NAME: &str = "wallet-for-agents";
@@ -1072,21 +1073,55 @@ fn tx(matches: &ArgMatches) -> Response {
         ));
     }
     let hash = format!("0x{}", digits.to_ascii_lowercase());
-    transaction(&network, &hash, matches.get_flag("wait"), deadline(matches))
+    // A hash of the log of sends stands for its whole record: a
+    // replacement may be the one that went through.
+    let record = home
+        .as_deref()
+        .and_then(|home| sends::record_hashes(home, network.chain.id, &hash));
+    transaction_of(
+        &network,
+        &hash,
+        record.as_deref(),
+        matches.get_flag("wait"),
+        deadline(matches),
+    )
 }
 
 /// `tx`: the status of `hash`; with `wait`, polls until a receipt appears
 /// or the deadline passes. A failed poll does not end the wait; the call
 /// fails with `RPC_UNAVAILABLE` only when no poll got a usable answer.
 pub fn transaction(network: &Network, hash: &str, wait: bool, deadline: Instant) -> Response {
+    transaction_of(network, hash, None, wait, deadline)
+}
+
+/// `tx` for `hash`; with `record`, the hashes of its record in the log of
+/// sends, the status of whichever of them is in a block, and `hash` as
+/// `requested_hash`.
+pub fn transaction_of(
+    network: &Network,
+    hash: &str,
+    record: Option<&[String]>,
+    wait: bool,
+    deadline: Instant,
+) -> Response {
     let chain = &network.chain;
     let mut client = network.client(deadline);
+    let hashes = record.map_or_else(|| vec![hash.to_owned()], <[String]>::to_vec);
+    let answer = |shown: &str, status: &Status| {
+        let mut response = tx_response(chain, shown, status);
+        if record.is_some()
+            && let Ok(data) = &mut response.result
+        {
+            data["requested_hash"] = json!(hash);
+        }
+        response
+    };
     let mut answered = false;
     let mut last_error = None;
     loop {
-        match tx::status(&mut client, hash) {
-            Ok(Status::Unknown) => answered = true,
-            Ok(status) => return tx_response(chain, hash, &status),
+        match tx::status_of_any(&mut client, &hashes) {
+            Ok((Status::Unknown, _)) => answered = true,
+            Ok((status, shown)) => return answer(&shown, &status),
             Err(RpcError::Unavailable { tried }) => {
                 last_error = Some(RpcError::Unavailable { tried });
             }
@@ -1098,7 +1133,7 @@ pub fn transaction(network: &Network, hash: &str, wait: bool, deadline: Instant)
     }
     match (answered, last_error) {
         (false, Some(error)) => Response::failure(rpc_failure(chain, error)),
-        _ => tx_response(chain, hash, &Status::Unknown),
+        _ => answer(hash, &Status::Unknown),
     }
 }
 
