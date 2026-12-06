@@ -393,6 +393,32 @@ fn key_is_never_printed() {
         );
     }
 
+    // Commands that do not use the key, run with the variable set to a
+    // valid and to an invalid key, with and without 0x.
+    let other_commands: [&[&str]; 7] = [
+        &["version"],
+        &["--version"],
+        &["schema"],
+        &["help"],
+        &["help", "init"],
+        &["init", "--help"],
+        &["address", "--help"],
+    ];
+    for args in other_commands {
+        for (value, digits) in [
+            (key.to_owned(), key),
+            (format!("0x{key}"), key),
+            (invalid.to_owned(), invalid),
+            (format!("0x{invalid}"), invalid),
+        ] {
+            let mut process = Command::new(BINARY);
+            process.args(args).env(KEY_ENV, &value);
+            let call = run_command(&mut process);
+            assert!(call.is_ok(), "{args:?}");
+            check_not_printed(&call, &home, digits, &format!("{args:?} with the variable"));
+        }
+    }
+
     // An invalid key file whose text is almost a key.
     let broken = scratch.home("broken");
     fs::create_dir_all(&broken).unwrap();
