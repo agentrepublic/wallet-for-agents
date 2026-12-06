@@ -1,0 +1,35 @@
+{
+  "arbitrum": {
+    "block": {
+      "baseFeePerGas": "0x141b760",
+      "number": "0x1fa34540"
+    },
+    "chain_id": 42161,
+    "estimate": "0x5208",
+    "host": "arb1.arbitrum.io",
+    "tip": "0x0"
+  },
+  "base": {
+    "block": {
+      "baseFeePerGas": "0x4c4b40",
+      "number": "0x3fc4ed8"
+    },
+    "chain_id": 8453,
+    "estimate": "0x5208",
+    "host": "mainnet.base.org",
+    "l1_fee_upper_bound": "0x0000000000000000000000000000000000000000000000000000000125365d0b",
+    "operator_fee": "0x0000000000000000000000000000000000000000000000000000000000000000",
+    "tip": "0xf4240",
+    "unsigned_length": 48
+  },
+  "ethereum": {
+    "block": {
+      "baseFeePerGas": "0x1aff30e6",
+      "number": "0x19572c2"
+    },
+    "chain_id": 1,
+    "estimate": "0x5208",
+    "host": "ethereum-rpc.publicnode.com",
+    "tip": "0xc409"
+  }
+}

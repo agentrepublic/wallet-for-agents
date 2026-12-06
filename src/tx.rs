@@ -1,5 +1,5 @@
-//! Transactions: the gas budget that `address --chain` suggests, and the
-//! status of a transaction by its hash.
+//! Transactions: the gas budget that `address --chain` suggests, receipts,
+//! and the status of a transaction by its hash.
 
 use alloy_primitives::{Address, U256};
 use serde_json::{Value, json};
@@ -164,50 +164,112 @@ impl Status {
     }
 }
 
-/// The block and the success of a receipt.
-struct Receipt {
-    block: u64,
-    success: bool,
+/// What a receipt says about a transaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Receipt {
+    pub block: u64,
+    pub success: bool,
+    /// The fee paid: `gasUsed x effectiveGasPrice`, plus `l1Fee` where the
+    /// receipt has it (OP Stack). `None` when the receipt lacks a field.
+    pub fee: Option<U256>,
 }
 
-fn parse_receipt(value: &Value) -> Option<Option<Receipt>> {
+/// Parses an answer to `eth_getTransactionReceipt` for `hash`: `Some(None)`
+/// for `null`, `None` when the answer is not usable. A receipt is usable
+/// only when its `transactionHash` is `hash`, in upper or lower case.
+pub fn parse_receipt(hash: &str, value: &Value) -> Option<Option<Receipt>> {
     if value.is_null() {
         return Some(None);
     }
     let receipt = value.as_object()?;
+    if !receipt
+        .get("transactionHash")?
+        .as_str()?
+        .eq_ignore_ascii_case(hash)
+    {
+        return None;
+    }
     let block = rpc::parse_quantity_u64(receipt.get("blockNumber")?)?;
     let success = match receipt.get("status")?.as_str()? {
         "0x1" => true,
         "0x0" => false,
         _ => return None,
     };
-    Some(Some(Receipt { block, success }))
+    let quantity = |key: &str| receipt.get(key).and_then(rpc::parse_quantity_u256);
+    let gas_fee = quantity("gasUsed")
+        .zip(quantity("effectiveGasPrice"))
+        .and_then(|(gas, price)| gas.checked_mul(price));
+    let fee = match receipt.get("l1Fee") {
+        None | Some(Value::Null) => gas_fee,
+        Some(l1) => gas_fee
+            .zip(rpc::parse_quantity_u256(l1))
+            .and_then(|(gas, l1)| gas.checked_add(l1)),
+    };
+    Some(Some(Receipt {
+        block,
+        success,
+        fee,
+    }))
+}
+
+/// Looks for the receipt of `hash` on every endpoint in order; returns the
+/// endpoint that showed it. An answer `null` from one endpoint is not
+/// final: the next one is asked.
+pub fn find_receipt(client: &mut Client, hash: &str) -> Result<Option<(usize, Receipt)>, RpcError> {
+    client.search("eth_getTransactionReceipt", json!([hash]), |value| {
+        parse_receipt(hash, value)
+    })
+}
+
+/// The confirmations of a receipt in `block`, counted on endpoint `index`:
+/// the latest block minus `block` plus one, at least one.
+pub fn confirmations(client: &mut Client, index: usize, block: u64) -> Result<u64, RpcError> {
+    let latest = client.call_at(index, "eth_blockNumber", json!([]), rpc::parse_quantity_u64)?;
+    Ok(latest.saturating_sub(block).saturating_add(1).max(1))
+}
+
+/// The status of the first of `hashes` that has a receipt, and that hash;
+/// [`Status::Unknown`] with the first hash when none has one. An answer
+/// `null` from one endpoint is not final: the next one is asked. The
+/// confirmations are counted on the endpoint that showed the receipt.
+pub fn status_of_any(client: &mut Client, hashes: &[String]) -> Result<(Status, String), RpcError> {
+    let mut answered = false;
+    let mut last_error = None;
+    for hash in hashes {
+        match find_receipt(client, hash) {
+            Ok(Some((index, receipt))) => {
+                let confirmations = confirmations(client, index, receipt.block)?;
+                let status = if receipt.success {
+                    Status::Confirmed {
+                        block: receipt.block,
+                        confirmations,
+                    }
+                } else {
+                    Status::Failed {
+                        block: receipt.block,
+                        confirmations,
+                    }
+                };
+                return Ok((status, hash.clone()));
+            }
+            Ok(None) => answered = true,
+            Err(RpcError::Unavailable { tried }) => {
+                last_error = Some(RpcError::Unavailable { tried });
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    match (answered, last_error) {
+        (false, Some(error)) => Err(error),
+        _ => Ok((Status::Unknown, hashes.first().cloned().unwrap_or_default())),
+    }
 }
 
 /// Looks for the receipt of `hash` on every endpoint in order. An answer
 /// `null` from one endpoint is not final: the next one is asked. The
 /// confirmations are counted on the endpoint that showed the receipt.
 pub fn status(client: &mut Client, hash: &str) -> Result<Status, RpcError> {
-    let found = client.search("eth_getTransactionReceipt", json!([hash]), parse_receipt)?;
-    let Some((index, receipt)) = found else {
-        return Ok(Status::Unknown);
-    };
-    let latest = client.call_at(index, "eth_blockNumber", json!([]), rpc::parse_quantity_u64)?;
-    let confirmations = latest
-        .saturating_sub(receipt.block)
-        .saturating_add(1)
-        .max(1);
-    Ok(if receipt.success {
-        Status::Confirmed {
-            block: receipt.block,
-            confirmations,
-        }
-    } else {
-        Status::Failed {
-            block: receipt.block,
-            confirmations,
-        }
-    })
+    status_of_any(client, &[hash.to_owned()]).map(|(status, _)| status)
 }
 
 #[cfg(test)]
@@ -222,6 +284,48 @@ mod tests {
             keccak256("getL1FeeUpperBound(uint256)")[..4]
         );
         assert_eq!(OPERATOR_FEE, keccak256("getOperatorFee(uint256)")[..4]);
+    }
+
+    #[test]
+    fn receipt_counts_only_for_the_hash_that_was_asked() {
+        let hash = format!("0x{}", "ab".repeat(32));
+        let receipt = |transaction_hash: Value| {
+            json!({
+                "transactionHash": transaction_hash,
+                "blockNumber": "0x10",
+                "status": "0x1",
+                "gasUsed": "0x5208",
+                "effectiveGasPrice": "0x3b9aca00",
+            })
+        };
+        let expected = Receipt {
+            block: 16,
+            success: true,
+            fee: Some(U256::from(21_000_000_000_000_u64)),
+        };
+        assert_eq!(
+            parse_receipt(&hash, &receipt(json!(hash))),
+            Some(Some(expected.clone()))
+        );
+        assert_eq!(
+            parse_receipt(
+                &hash,
+                &receipt(json!(hash.to_uppercase().replace("0X", "0x")))
+            ),
+            Some(Some(expected))
+        );
+        assert_eq!(parse_receipt(&hash, &Value::Null), Some(None));
+        let other = format!("0x{}", "11".repeat(32));
+        for unusable in [json!(other), json!(null), json!(7), json!("")] {
+            assert_eq!(
+                parse_receipt(&hash, &receipt(unusable.clone())),
+                None,
+                "{unusable}"
+            );
+        }
+        let mut without = receipt(json!(hash));
+        without.as_object_mut().unwrap().remove("transactionHash");
+        assert_eq!(parse_receipt(&hash, &without), None);
     }
 
     #[test]

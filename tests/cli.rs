@@ -166,7 +166,7 @@ fn schema_lists_every_flag_that_help_shows() {
     assert_eq!(
         names,
         BTreeSet::from([
-            "address", "balance", "help", "init", "schema", "tx", "version"
+            "address", "balance", "help", "init", "schema", "send", "tx", "version"
         ])
     );
     for command in commands {
@@ -200,11 +200,28 @@ fn schema_lists_error_codes_with_retryable() {
             {"code": "RPC_UNAVAILABLE", "retryable": true},
             {"code": "WRONG_CHAIN", "retryable": false},
             {"code": "UNSUPPORTED_CHAIN", "retryable": false},
+            {"code": "FORBIDDEN_RECIPIENT", "retryable": false},
+            {"code": "INSUFFICIENT_FUNDS", "retryable": false},
+            {"code": "INSUFFICIENT_GAS", "retryable": false},
+            {"code": "TRANSFER_WOULD_FAIL", "retryable": false},
+            {"code": "DUPLICATE_PAYMENT", "retryable": false},
+            {"code": "BUSY", "retryable": true},
+            {"code": "PREVIOUS_SEND_PENDING", "retryable": true},
+            {"code": "PREVIOUS_SEND_UNRESOLVED", "retryable": true},
+            {"code": "SEND_REJECTED", "retryable": false},
+            {"code": "TX_FAILED", "retryable": false},
+            {"code": "LOG_UNREADABLE", "retryable": false},
         ])
     );
     assert_eq!(
         schema["warnings"],
-        json!(["INSECURE_PERMISSIONS", "GAS_ESTIMATE_UNAVAILABLE"])
+        json!([
+            "INSECURE_PERMISSIONS",
+            "GAS_ESTIMATE_UNAVAILABLE",
+            "PREVIOUS_SEND_FINISHED",
+            "STATUS_UNKNOWN",
+            "REPLACEMENT_UNAFFORDABLE"
+        ])
     );
     assert_eq!(schema["version"], env!("CARGO_PKG_VERSION"));
 }

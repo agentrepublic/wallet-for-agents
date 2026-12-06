@@ -56,6 +56,17 @@ code_list! {
         RpcUnavailable,
         WrongChain,
         UnsupportedChain,
+        ForbiddenRecipient,
+        InsufficientFunds,
+        InsufficientGas,
+        TransferWouldFail,
+        DuplicatePayment,
+        Busy,
+        PreviousSendPending,
+        PreviousSendUnresolved,
+        SendRejected,
+        TxFailed,
+        LogUnreadable,
     }
 }
 
@@ -64,6 +75,9 @@ code_list! {
     pub enum WarningCode {
         InsecurePermissions,
         GasEstimateUnavailable,
+        PreviousSendFinished,
+        StatusUnknown,
+        ReplacementUnaffordable,
     }
 }
 
@@ -82,8 +96,19 @@ impl ErrorCode {
             | ErrorCode::InvalidAmount
             | ErrorCode::InvalidAddress
             | ErrorCode::WrongChain
-            | ErrorCode::UnsupportedChain => false,
-            ErrorCode::RpcUnavailable => true,
+            | ErrorCode::UnsupportedChain
+            | ErrorCode::ForbiddenRecipient
+            | ErrorCode::InsufficientFunds
+            | ErrorCode::InsufficientGas
+            | ErrorCode::TransferWouldFail
+            | ErrorCode::DuplicatePayment
+            | ErrorCode::SendRejected
+            | ErrorCode::TxFailed
+            | ErrorCode::LogUnreadable => false,
+            ErrorCode::RpcUnavailable
+            | ErrorCode::Busy
+            | ErrorCode::PreviousSendPending
+            | ErrorCode::PreviousSendUnresolved => true,
         }
     }
 }

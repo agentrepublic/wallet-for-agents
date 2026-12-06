@@ -289,9 +289,11 @@ fn a_null_receipt_from_one_endpoint_is_not_final() {
         })
     };
     let with = Stub::chain(1, |request| match request.method.as_str() {
-        "eth_getTransactionReceipt" => {
-            Reply::Result(json!({"blockNumber": "0x5", "status": "0x1"}))
-        }
+        "eth_getTransactionReceipt" => Reply::Result(json!({
+            "transactionHash": request.params[0],
+            "blockNumber": "0x5",
+            "status": "0x1",
+        })),
         "eth_blockNumber" => Reply::Result(json!("0x9")),
         _ => Reply::Error(-32601, "method not found".to_owned()),
     });

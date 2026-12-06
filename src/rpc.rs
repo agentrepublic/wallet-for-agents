@@ -202,6 +202,45 @@ impl Client {
         }
     }
 
+    /// The scheme and host of endpoint `index`.
+    pub fn host(&self, index: usize) -> &str {
+        &self.endpoints[index].host
+    }
+
+    /// Whether the chain id of endpoint `index` has been checked in this call.
+    pub fn is_checked(&self, index: usize) -> bool {
+        self.endpoints[index].checked
+    }
+
+    /// Sends a signed transaction to endpoint `index` and classifies the
+    /// answer. Only an endpoint whose chain id was checked is asked; any
+    /// other gets no request and counts as [`Broadcast::Unknown`].
+    pub fn send_raw_at(&mut self, index: usize, raw: &str) -> Broadcast {
+        if self.stopped.is_some() || !self.endpoints[index].checked {
+            return Broadcast::Unknown("not asked: its chain id was not checked".to_owned());
+        }
+        match self.request(index, "eth_sendRawTransaction", &json!([raw])) {
+            Ok(Ok(Value::String(_))) => Broadcast::Accepted,
+            Ok(Ok(_)) => Broadcast::Unknown("the answer is not a transaction hash".to_owned()),
+            Ok(Err(error)) => {
+                let message = error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let message = output::node_message(&output::hide_rpc_url(
+                    message,
+                    &self.endpoints[index].url,
+                ));
+                match classify_send_error(&message) {
+                    SendClass::Accepted => Broadcast::Accepted,
+                    SendClass::Refused => Broadcast::Refused(message),
+                    SendClass::Unknown => Broadcast::Unknown(message),
+                }
+            }
+            Err(reason) => Broadcast::Unknown(reason),
+        }
+    }
+
     /// The error that stopped the call, if an endpoint reported another chain.
     fn check_stopped(&self) -> Result<(), RpcError> {
         match &self.stopped {
@@ -323,6 +362,58 @@ fn error_attempt<T>(method: &str, error: &Value, url: &str) -> Attempt<T> {
     )))
 }
 
+/// What an endpoint did with a signed transaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Broadcast {
+    /// It returned a hash, or said the transaction is already known.
+    Accepted,
+    /// It refused for good; the text of the node.
+    Refused(String),
+    /// Anything else: silence, a broken connection, a status other than
+    /// 200, an unfamiliar text; the reason or the text of the node.
+    Unknown(String),
+}
+
+/// The class of a JSON-RPC error text in answer to `eth_sendRawTransaction`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendClass {
+    Accepted,
+    Refused,
+    Unknown,
+}
+
+/// Texts that mean the node already has the transaction.
+const ACCEPTED_TEXTS: [&str; 2] = ["already known", "already imported"];
+
+/// Texts that mean the node refused the transaction for good. Sources:
+/// go-ethereum v1.17.11 (`core/error.go`, `core/txpool/errors.go`), reth
+/// v2.11.0 (`rpc-eth-types`), anvil v1.10.1.
+const REFUSED_TEXTS: [&str; 9] = [
+    "insufficient funds",
+    "intrinsic gas too low",
+    "insufficient gas for floor data gas cost",
+    "exceeds block gas limit",
+    "exceeds max transaction gas limit",
+    "transaction gas limit too high",
+    "exceeds the configured cap",
+    "sender not an eoa",
+    "invalid sender",
+];
+
+/// Classifies the error text of `eth_sendRawTransaction` by the phrases it
+/// contains, without case. An unfamiliar text is unknown: a wrong guess
+/// that way costs a repeated command, the other way a payment made twice.
+pub fn classify_send_error(message: &str) -> SendClass {
+    let lower = message.to_ascii_lowercase();
+    if ACCEPTED_TEXTS.iter().any(|text| lower.contains(text)) {
+        SendClass::Accepted
+    } else if REFUSED_TEXTS.iter().any(|text| lower.contains(text)) {
+        SendClass::Refused
+    } else {
+        SendClass::Unknown
+    }
+}
+
 /// A short reason for a transport failure. It names no part of the URL.
 fn transport_reason(error: &ureq::Error) -> String {
     match error {
@@ -414,6 +505,50 @@ mod tests {
         assert_eq!(parse_data(&json!("0x")), Some(vec![]));
         assert_eq!(parse_data(&json!("0x0a0b")), Some(vec![10, 11]));
         assert_eq!(parse_data(&json!("0x0")), None);
+    }
+
+    #[test]
+    fn answers_to_a_sent_transaction_are_classified_by_their_text() {
+        let cases = [
+            ("already known", SendClass::Accepted),
+            ("transaction already imported", SendClass::Accepted),
+            ("ALREADY KNOWN", SendClass::Accepted),
+            (
+                "insufficient funds for gas * price + value",
+                SendClass::Refused,
+            ),
+            (
+                "Insufficient funds for gas * price + value",
+                SendClass::Refused,
+            ),
+            ("intrinsic gas too low", SendClass::Refused),
+            (
+                "insufficient gas for floor data gas cost",
+                SendClass::Refused,
+            ),
+            ("exceeds block gas limit", SendClass::Refused),
+            ("exceeds max transaction gas limit", SendClass::Refused),
+            ("transaction gas limit too high", SendClass::Refused),
+            (
+                "tx fee (1.00 ether) exceeds the configured cap (1.00 ether)",
+                SendClass::Refused,
+            ),
+            ("sender not an eoa", SendClass::Refused),
+            ("invalid sender", SendClass::Refused),
+            ("nonce too low", SendClass::Unknown),
+            ("replacement transaction underpriced", SendClass::Unknown),
+            ("transaction underpriced", SendClass::Unknown),
+            (
+                "max fee per gas less than block base fee",
+                SendClass::Unknown,
+            ),
+            ("txpool is full", SendClass::Unknown),
+            ("internal error", SendClass::Unknown),
+            ("", SendClass::Unknown),
+        ];
+        for (text, class) in cases {
+            assert_eq!(classify_send_error(text), class, "{text}");
+        }
     }
 
     #[test]

@@ -11,6 +11,9 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+use alloy_consensus::{SignableTransaction, Signed, TxEip1559};
+use alloy_primitives::Address;
+use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
 
 /// The environment variable that holds the key. When it is set, the key
@@ -151,6 +154,56 @@ pub fn init(home: &Path, env_key: Option<OsString>) -> Result<Wallet, KeyError> 
         exposed(home, &file)?
     };
     Ok(file_wallet(&signer, created, exposed))
+}
+
+/// The wallet key, able to sign transactions. Neither its `Debug` form nor
+/// any of its methods shows the key.
+pub struct WalletSigner {
+    signer: PrivateKeySigner,
+}
+
+impl std::fmt::Debug for WalletSigner {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("WalletSigner")
+            .field("address", &self.signer.address())
+            .finish()
+    }
+}
+
+impl WalletSigner {
+    /// The address of the key.
+    pub fn address(&self) -> Address {
+        self.signer.address()
+    }
+
+    /// Signs `transaction`. Fails only when the signature cannot be made;
+    /// the error names no part of the key.
+    pub fn sign(&self, transaction: TxEip1559) -> Result<Signed<TxEip1559>, String> {
+        let hash = transaction.signature_hash();
+        let signature = self
+            .signer
+            .sign_hash_sync(&hash)
+            .map_err(|_| "the transaction could not be signed".to_owned())?;
+        Ok(transaction.into_signed(signature))
+    }
+}
+
+/// The key of [`load`], able to sign: from `env_key` (the value of
+/// [`KEY_ENV`]) when that is `Some`, otherwise from the key file of
+/// `home`. Never touches the network or writes anything.
+pub fn signer(home: &Path, env_key: Option<OsString>) -> Result<WalletSigner, KeyError> {
+    let signer = match env_key {
+        Some(value) => value
+            .to_str()
+            .and_then(parse_key)
+            .ok_or(KeyError::InvalidKeyInEnv)?,
+        None => {
+            let file = home.join(KEY_FILE);
+            read_key_file(&file)?.ok_or(KeyError::NoWallet { file })?
+        }
+    };
+    Ok(WalletSigner { signer })
 }
 
 fn from_env(value: &OsString) -> Result<Wallet, KeyError> {
@@ -431,6 +484,19 @@ mod tests {
         for text in &rejected {
             assert!(parse_key(text).is_none(), "{text:?}");
         }
+    }
+
+    #[test]
+    fn debug_form_of_the_signer_shows_the_address_and_not_the_key() {
+        let key = "ab".repeat(32);
+        let signer = signer(Path::new("/nowhere"), Some(OsString::from(&key))).unwrap();
+        let shown = format!("{signer:?}");
+        assert!(!shown.to_lowercase().contains(&key), "{shown}");
+        assert!(shown.starts_with("WalletSigner"), "{shown}");
+        assert!(
+            shown.contains(&format!("{:?}", signer.address())),
+            "{shown}"
+        );
     }
 
     #[test]
