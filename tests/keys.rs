@@ -575,10 +575,13 @@ fn missing_wallet_and_unusable_paths_are_reported_with_their_codes() {
         );
     }
     let missing_parent = scratch.home("missing").join("wallet");
+    let call_without_parent = call("init", &missing_parent, None);
+    assert_eq!(call_without_parent.error()["code"], "IO_ERROR");
     assert_eq!(
-        call("init", &missing_parent, None).error()["code"],
-        "IO_ERROR"
+        call_without_parent.error()["hint"],
+        "create the parent directory first; only the last directory of the path is created"
     );
+    assert!(!scratch.home("missing").exists());
 
     let key_is_a_directory = scratch.home("key-dir");
     fs::create_dir_all(key_is_a_directory.join("key")).unwrap();

@@ -32,6 +32,11 @@ const SHARED_BITS: u32 = 0o077;
 /// The number of hexadecimal digits in a key.
 const KEY_DIGITS: usize = 64;
 
+/// The action of [`KeyError::Io`] when the data directory cannot be
+/// created. Only the last directory of the path is created; a missing
+/// parent gives this action with [`ErrorKind::NotFound`].
+pub const CREATE_HOME: &str = "create the data directory";
+
 /// Where the key of a call came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeySource {
@@ -235,7 +240,7 @@ fn create_home(home: &Path) -> Result<bool, KeyError> {
                 })
             }
         }
-        Err(error) => Err(io_error("create the data directory", home)(error)),
+        Err(error) => Err(io_error(CREATE_HOME, home)(error)),
     }
 }
 

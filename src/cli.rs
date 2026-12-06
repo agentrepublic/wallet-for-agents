@@ -1,6 +1,7 @@
 //! Command-line parsing and the commands of this build.
 
 use std::ffi::OsString;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use clap::error::ErrorKind;
@@ -261,11 +262,18 @@ fn key_failure(error: KeyError) -> Failure {
             action,
             path,
             error,
-        } => Failure::new(
-            ErrorCode::IoError,
-            format!("cannot {action} {}: {error}", path.display()),
-            "",
-        ),
+        } => {
+            let hint = if action == keys::CREATE_HOME && error.kind() == io::ErrorKind::NotFound {
+                "create the parent directory first; only the last directory of the path is created"
+            } else {
+                ""
+            };
+            Failure::new(
+                ErrorCode::IoError,
+                format!("cannot {action} {}: {error}", path.display()),
+                hint,
+            )
+        }
     }
 }
 
