@@ -5,8 +5,10 @@ name: Live check
 # chain a dry run of send from a new, empty wallet, which must end with
 # INSUFFICIENT_FUNDS and a fee reserve above zero. The wallet is created in
 # the job, and its key is never printed. Read-only; not part of the checks
-# of a pull request. Exit code 1: an answer differs from
-# the table; 2: a check got no usable answer (see examples/live_check.rs).
+# of a pull request. Exit code 1: a check differs from what is expected (an
+# answer differs from the table, a dry run ends another way, or the wallet
+# is not created); 2: a check got no usable answer (see
+# examples/live_check.rs).
 on:
   workflow_dispatch:
   schedule:

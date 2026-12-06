@@ -8,9 +8,12 @@
 //!
 //! Exit codes:
 //!
-//! - 0: every check matches the table.
-//! - 1: at least one answer differs from the table (`MISMATCH`). The table
-//!   is wrong; fix it now.
+//! - 0: every check gives what is expected.
+//! - 1: at least one check differs from what is expected (`MISMATCH`): an
+//!   answer differs from the table, a dry run of `send` ends another way,
+//!   or the wallet for the dry runs cannot be created. The line of each such
+//!   check says what differs; fix the table, the code or the environment
+//!   now.
 //! - 2: nothing differs, but at least one check got no usable answer even
 //!   after the retries (`UNCHECKED`). Run again; when the same endpoint
 //!   stays unchecked in two runs in a row, replace it.
@@ -48,14 +51,14 @@ const PAUSES: [Duration; 3] = [
 /// The outcome of one check.
 enum Outcome {
     Matches,
-    /// The answer differs from the table; retrying will not help.
+    /// The check differs from what is expected; it is not retried.
     Mismatch(String),
     /// No usable answer this time.
     Unreachable(String),
 }
 
-/// The counts of checks that differ from the table and of checks without a
-/// usable answer.
+/// The counts of checks that differ from what is expected and of checks
+/// without a usable answer.
 #[derive(Default)]
 struct Totals {
     mismatches: u32,
@@ -110,9 +113,11 @@ fn main() -> ExitCode {
         mismatches,
         unchecked,
     } = totals;
-    println!("{mismatches} checks differ from the table, {unchecked} checks got no usable answer");
+    println!(
+        "{mismatches} checks differ from what is expected, {unchecked} checks got no usable answer"
+    );
     if mismatches > 0 {
-        println!("result: MISMATCH, the table is wrong");
+        println!("result: MISMATCH, a check differs from what is expected");
         ExitCode::from(1)
     } else if unchecked > 0 {
         println!("result: UNCHECKED, run again; replace an endpoint unchecked twice in a row");
