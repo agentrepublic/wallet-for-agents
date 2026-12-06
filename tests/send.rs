@@ -1977,6 +1977,58 @@ fn continued_payment_is_rejected_only_when_the_whole_list_refused() {
 }
 
 #[test]
+fn open_payment_accepted_by_a_call_before_is_never_rejected_by_a_later_refusal() {
+    let anvil = Anvil::start(CHAIN, &["--no-mining"]);
+    let wallet = Wallet::new("accepted-before");
+    anvil.set_balance(&wallet.address, ETHER);
+    let to = recipient(90);
+    let first = wallet.library(&[relay(&anvil.url).url()], false, &to, MILLI, SHORT);
+    assert_eq!(first["data"]["status"], "unknown", "{first}");
+    assert_eq!(
+        wallet.events(),
+        [(1, "signed".into()), (1, "accepted".into())]
+    );
+
+    // Now the whole list refuses the same transaction: the acceptance of
+    // the call before still keeps the payment open.
+    let refuser = proxy(&anvil.url, |request| {
+        (request.method == SEND_RAW).then(|| Reply::Error(-32000, REFUSAL.to_owned()))
+    });
+    let second = wallet.library(&[refuser.url()], false, &to, MILLI, MEDIUM);
+    assert_eq!(second["data"]["status"], "unknown", "{second}");
+    assert!(warning(&second, "STATUS_UNKNOWN").contains(REFUSAL));
+    assert_eq!(
+        wallet.events(),
+        [(1, "signed".into()), (1, "accepted".into())]
+    );
+}
+
+#[test]
+fn new_payment_refused_by_every_participant_is_rejected_although_another_endpoint_is_silent() {
+    let anvil = Anvil::start(CHAIN, &["--no-mining"]);
+    let wallet = Wallet::new("created-now");
+    anvil.set_balance(&wallet.address, ETHER);
+    let refuser = proxy(&anvil.url, |request| {
+        (request.method == SEND_RAW).then(|| Reply::Error(-32000, REFUSAL.to_owned()))
+    });
+    // The second endpoint of the list is silent: it takes no part, and the
+    // record was created by this call.
+    let call = wallet.library(
+        &[refuser.url(), closed_url()],
+        false,
+        &recipient(93),
+        MILLI,
+        MEDIUM,
+    );
+    assert_eq!(code(&call), "SEND_REJECTED", "{call}");
+    assert_eq!(
+        wallet.events(),
+        [(1, "signed".into()), (1, "rejected".into())]
+    );
+    assert_eq!(count(&anvil, &wallet.address, "pending"), 0);
+}
+
+#[test]
 fn request_debug_form_does_not_show_the_key() {
     let request = send::Request {
         network: Network {
