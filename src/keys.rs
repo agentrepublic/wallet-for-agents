@@ -487,6 +487,19 @@ mod tests {
     }
 
     #[test]
+    fn debug_form_of_the_signer_shows_the_address_and_not_the_key() {
+        let key = "ab".repeat(32);
+        let signer = signer(Path::new("/nowhere"), Some(OsString::from(&key))).unwrap();
+        let shown = format!("{signer:?}");
+        assert!(!shown.to_lowercase().contains(&key), "{shown}");
+        assert!(shown.starts_with("WalletSigner"), "{shown}");
+        assert!(
+            shown.contains(&format!("{:?}", signer.address())),
+            "{shown}"
+        );
+    }
+
+    #[test]
     fn hide_keys_hides_runs_of_64_digits_or_more() {
         let key = "ab".repeat(32);
         assert_eq!(hide_keys(&format!("'{key}'")), "'<hidden>'");
