@@ -596,8 +596,9 @@ pub fn prepare(paths: &Paths) -> io::Result<()> {
     Ok(())
 }
 
-/// Opens `path` for appending, creating it with mode 0600; a new file is
-/// flushed into its directory before this returns.
+/// Opens `path` to append when `append` is set, and otherwise to read and
+/// write; creates it with mode 0600, and a new file is flushed into its
+/// directory before this returns.
 fn open_private(path: &Path, append: bool) -> io::Result<File> {
     let created = !path.exists();
     let file = OpenOptions::new()

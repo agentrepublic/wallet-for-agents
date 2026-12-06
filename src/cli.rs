@@ -194,7 +194,7 @@ pub fn command() -> Command {
                     Arg::new("confirm")
                         .long("confirm")
                         .value_name("CASE")
-                        .help("Allow a stop that the wallet asks to confirm: duplicate:<hash>"),
+                        .help("Go on past a stop that the wallet asks to confirm: duplicate:<hash>"),
                 )
                 .arg(rpc_arg())
                 .arg(timeout_arg()),

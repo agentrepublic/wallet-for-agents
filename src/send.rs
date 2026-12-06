@@ -143,7 +143,7 @@ fn bump(value: u128) -> Option<u128> {
     value.checked_add(value.div_ceil(10).max(1))
 }
 
-/// What one endpoint did with the broadcast of this call.
+/// What the endpoints did with the broadcast of this call.
 #[derive(Default)]
 struct Spread {
     accepted: bool,

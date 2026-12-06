@@ -176,7 +176,7 @@ pub struct Receipt {
 
 /// Parses an answer to `eth_getTransactionReceipt` for `hash`: `Some(None)`
 /// for `null`, `None` when the answer is not usable. A receipt is usable
-/// only when its `transactionHash` is `hash`, in any case of the letters.
+/// only when its `transactionHash` is `hash`, in upper or lower case.
 pub fn parse_receipt(hash: &str, value: &Value) -> Option<Option<Receipt>> {
     if value.is_null() {
         return Some(None);
