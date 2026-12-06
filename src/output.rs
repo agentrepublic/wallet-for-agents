@@ -18,6 +18,7 @@
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use alloy_primitives::U256;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -47,6 +48,14 @@ code_list! {
         IoError,
         NoWallet,
         InvalidKey,
+        UnknownChain,
+        UnknownToken,
+        InvalidToken,
+        InvalidAmount,
+        InvalidAddress,
+        RpcUnavailable,
+        WrongChain,
+        UnsupportedChain,
     }
 }
 
@@ -54,6 +63,7 @@ code_list! {
     /// The code of a warning attached to a response.
     pub enum WarningCode {
         InsecurePermissions,
+        GasEstimateUnavailable,
     }
 }
 
@@ -65,7 +75,15 @@ impl ErrorCode {
             | ErrorCode::Internal
             | ErrorCode::IoError
             | ErrorCode::NoWallet
-            | ErrorCode::InvalidKey => false,
+            | ErrorCode::InvalidKey
+            | ErrorCode::UnknownChain
+            | ErrorCode::UnknownToken
+            | ErrorCode::InvalidToken
+            | ErrorCode::InvalidAmount
+            | ErrorCode::InvalidAddress
+            | ErrorCode::WrongChain
+            | ErrorCode::UnsupportedChain => false,
+            ErrorCode::RpcUnavailable => true,
         }
     }
 }
@@ -253,6 +271,56 @@ pub fn rpc_endpoint_for_display(url: &str) -> Option<String> {
     Some(format!("{scheme}://{host}"))
 }
 
+/// Replaces every `http` or `https` URL in `text` with its scheme and host,
+/// so that a message that repeats an argument does not show an access key
+/// in the path, the query or the user part of an RPC URL.
+pub fn hide_urls(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = find_url(rest) {
+        shown.push_str(&rest[..start]);
+        let url = &rest[start..];
+        let end = url
+            .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '`' | '<' | '>'))
+            .unwrap_or(url.len());
+        match rpc_endpoint_for_display(&url[..end]) {
+            Some(display) => shown.push_str(&display),
+            None => shown.push_str("<url>"),
+        }
+        rest = &url[end..];
+    }
+    shown.push_str(rest);
+    shown
+}
+
+/// The byte index of the first `http://` or `https://`, in any case.
+fn find_url(text: &str) -> Option<usize> {
+    let lower = text.to_ascii_lowercase();
+    [lower.find("http://"), lower.find("https://")]
+        .into_iter()
+        .flatten()
+        .min()
+}
+
+/// Writes `units` of an asset with `decimals` as a decimal number: no
+/// trailing zeros after the point, no point for a whole number, and no
+/// exponent.
+pub fn format_units(units: U256, decimals: u8) -> String {
+    let digits = units.to_string();
+    let decimals = usize::from(decimals);
+    if decimals == 0 {
+        return digits;
+    }
+    let padded = format!("{digits:0>width$}", width = decimals + 1);
+    let (whole, fraction) = padded.split_at(padded.len() - decimals);
+    let fraction = fraction.trim_end_matches('0');
+    if fraction.is_empty() {
+        whole.to_owned()
+    } else {
+        format!("{whole}.{fraction}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,6 +430,45 @@ mod tests {
             assert_eq!(shown, *expected);
             assert!(!shown.contains(key), "{shown}");
         }
+    }
+
+    #[test]
+    fn urls_in_messages_show_only_scheme_and_host() {
+        let key = "k3y0nly4test";
+        let text = format!(
+            "unexpected argument 'https://user:{key}@rpc.example.org/v2/{key}?a={key}' found, \
+             and HTTP://rpc.example.org/{key} too"
+        );
+        let shown = hide_urls(&text);
+        assert!(!shown.contains(key), "{shown}");
+        assert_eq!(
+            shown,
+            "unexpected argument 'https://rpc.example.org' found, and http://rpc.example.org too"
+        );
+        assert_eq!(hide_urls("no url here"), "no url here");
+        assert_eq!(hide_urls(&format!("https://{key}")), "https://k3y0nly4test");
+        assert_eq!(hide_urls(&format!("x https:///{key}")), "x <url>");
+    }
+
+    #[test]
+    fn units_are_written_without_trailing_zeros_or_exponent() {
+        let cases: &[(u128, u8, &str)] = &[
+            (1_500_000, 6, "1.5"),
+            (1, 6, "0.000001"),
+            (0, 6, "0"),
+            (1_000_000, 6, "1"),
+            (10_000_000, 6, "10"),
+            (123, 0, "123"),
+            (1_000_000_000_000_000_000, 18, "1"),
+            (1_230_000_000_000_000, 18, "0.00123"),
+        ];
+        for (units, decimals, expected) in cases {
+            assert_eq!(format_units(U256::from(*units), *decimals), *expected);
+        }
+        assert_eq!(
+            format_units(U256::MAX, 18),
+            "115792089237316195423570985008687907853269984665640564039457.584007913129639935"
+        );
     }
 
     #[test]

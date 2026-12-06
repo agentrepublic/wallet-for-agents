@@ -165,7 +165,9 @@ fn schema_lists_every_flag_that_help_shows() {
         .collect();
     assert_eq!(
         names,
-        BTreeSet::from(["address", "help", "init", "schema", "version"])
+        BTreeSet::from([
+            "address", "balance", "help", "init", "schema", "tx", "version"
+        ])
     );
     for command in commands {
         let name = command["name"].as_str().unwrap();
@@ -190,8 +192,19 @@ fn schema_lists_error_codes_with_retryable() {
             {"code": "IO_ERROR", "retryable": false},
             {"code": "NO_WALLET", "retryable": false},
             {"code": "INVALID_KEY", "retryable": false},
+            {"code": "UNKNOWN_CHAIN", "retryable": false},
+            {"code": "UNKNOWN_TOKEN", "retryable": false},
+            {"code": "INVALID_TOKEN", "retryable": false},
+            {"code": "INVALID_AMOUNT", "retryable": false},
+            {"code": "INVALID_ADDRESS", "retryable": false},
+            {"code": "RPC_UNAVAILABLE", "retryable": true},
+            {"code": "WRONG_CHAIN", "retryable": false},
+            {"code": "UNSUPPORTED_CHAIN", "retryable": false},
         ])
     );
-    assert_eq!(schema["warnings"], json!(["INSECURE_PERMISSIONS"]));
+    assert_eq!(
+        schema["warnings"],
+        json!(["INSECURE_PERMISSIONS", "GAS_ESTIMATE_UNAVAILABLE"])
+    );
     assert_eq!(schema["version"], env!("CARGO_PKG_VERSION"));
 }

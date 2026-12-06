@@ -1,0 +1,403 @@
+//! A small JSON-RPC client over HTTP: endpoints in order, a check of each
+//! endpoint's chain id, and the classification of failures.
+//!
+//! An endpoint is left for the next one on a network error, a timeout, any
+//! HTTP status other than 200, a body that is not a JSON-RPC answer, and any
+//! JSON-RPC error except a substantive one: a revert or missing funds,
+//! which is an answer about the request itself.
+
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use crate::output;
+
+/// The longest time one request may take.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The largest response body that is read, in bytes.
+const MAX_BODY: u64 = 4 * 1024 * 1024;
+
+/// An endpoint that was tried and why it gave no usable answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tried {
+    /// The scheme and host of the endpoint; never its path or query.
+    pub host: String,
+    pub reason: String,
+}
+
+/// Why a request got no usable answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RpcError {
+    /// No endpoint gave a usable answer.
+    Unavailable { tried: Vec<Tried> },
+    /// An endpoint reported another chain id. Nothing more is asked.
+    WrongChain { host: String, reported: u64 },
+    /// The node answered that the call reverts or lacks funds.
+    Substantive { message: String },
+}
+
+/// What one endpoint did with one request.
+enum Attempt<T> {
+    Answer(T),
+    /// The endpoint gave no usable answer; the reason is for `Tried`.
+    Unusable(String),
+    WrongChain(u64),
+    Substantive(String),
+}
+
+struct Endpoint {
+    url: String,
+    host: String,
+    /// Whether `eth_chainId` of this endpoint has been checked.
+    checked: bool,
+}
+
+/// A client for one chain: its endpoints in order, and the deadline of the
+/// whole call. After the deadline no new request starts; a request already
+/// started runs to its own [`REQUEST_TIMEOUT`].
+pub struct Client {
+    chain_id: u64,
+    endpoints: Vec<Endpoint>,
+    /// The endpoint that answered last; requests start there.
+    current: usize,
+    deadline: Instant,
+    agent: ureq::Agent,
+    /// Set once an endpoint reports another chain: the call stops, and no
+    /// endpoint is asked anything more.
+    stopped: Option<RpcError>,
+}
+
+impl Client {
+    /// A client for the chain `chain_id` over `urls`, tried in this order.
+    /// Every URL must be an `http` or `https` URL with a host.
+    pub fn new(chain_id: u64, urls: &[String], deadline: Instant) -> Client {
+        let config = ureq::Agent::config_builder()
+            // A status other than 200 is a reason to try the next endpoint,
+            // not an error of the request itself.
+            .http_status_as_error(false)
+            // A redirect would send the request to an address outside the list.
+            .max_redirects(0)
+            .timeout_global(Some(REQUEST_TIMEOUT))
+            .build();
+        let endpoints = urls
+            .iter()
+            .map(|url| Endpoint {
+                url: url.clone(),
+                host: output::rpc_endpoint_for_display(url)
+                    .unwrap_or_else(|| "an invalid endpoint".to_owned()),
+                checked: false,
+            })
+            .collect();
+        Client {
+            chain_id,
+            endpoints,
+            current: 0,
+            deadline,
+            agent: config.into(),
+            stopped: None,
+        }
+    }
+
+    /// The deadline of the whole call.
+    pub fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    /// The number of endpoints.
+    pub fn len(&self) -> usize {
+        self.endpoints.len()
+    }
+
+    /// Whether the client has no endpoints.
+    pub fn is_empty(&self) -> bool {
+        self.endpoints.is_empty()
+    }
+
+    /// Sends `method` to the endpoints, starting with the one that answered
+    /// last, until one gives a usable answer that `decode` accepts.
+    pub fn call<T>(
+        &mut self,
+        method: &str,
+        params: Value,
+        decode: impl Fn(&Value) -> Option<T>,
+    ) -> Result<T, RpcError> {
+        self.check_stopped()?;
+        let mut tried = Vec::new();
+        let count = self.endpoints.len();
+        for step in 0..count {
+            let index = (self.current + step) % count;
+            match self.attempt(index, method, &params, &decode) {
+                Attempt::Answer(value) => {
+                    self.current = index;
+                    return Ok(value);
+                }
+                Attempt::Unusable(reason) => tried.push(Tried {
+                    host: self.endpoints[index].host.clone(),
+                    reason,
+                }),
+                Attempt::WrongChain(reported) => return Err(self.stop(index, reported)),
+                Attempt::Substantive(message) => {
+                    self.current = index;
+                    return Err(RpcError::Substantive { message });
+                }
+            }
+        }
+        Err(RpcError::Unavailable { tried })
+    }
+
+    /// Sends `method` to every endpoint in list order until one gives an
+    /// answer that `found` accepts. Returns `Ok(None)` when at least one
+    /// endpoint gave a usable answer and none was accepted, for example
+    /// when every endpoint answered `null`.
+    pub fn search<T>(
+        &mut self,
+        method: &str,
+        params: Value,
+        decode: impl Fn(&Value) -> Option<Option<T>>,
+    ) -> Result<Option<(usize, T)>, RpcError> {
+        self.check_stopped()?;
+        let mut tried = Vec::new();
+        let mut usable = false;
+        for index in 0..self.endpoints.len() {
+            match self.attempt(index, method, &params, &decode) {
+                Attempt::Answer(Some(value)) => return Ok(Some((index, value))),
+                Attempt::Answer(None) => usable = true,
+                Attempt::Unusable(reason) => tried.push(Tried {
+                    host: self.endpoints[index].host.clone(),
+                    reason,
+                }),
+                Attempt::WrongChain(reported) => return Err(self.stop(index, reported)),
+                Attempt::Substantive(message) => return Err(RpcError::Substantive { message }),
+            }
+        }
+        if usable {
+            Ok(None)
+        } else {
+            Err(RpcError::Unavailable { tried })
+        }
+    }
+
+    /// Sends `method` to the endpoint `index` only.
+    pub fn call_at<T>(
+        &mut self,
+        index: usize,
+        method: &str,
+        params: Value,
+        decode: impl Fn(&Value) -> Option<T>,
+    ) -> Result<T, RpcError> {
+        self.check_stopped()?;
+        match self.attempt(index, method, &params, &decode) {
+            Attempt::Answer(value) => Ok(value),
+            Attempt::Unusable(reason) => Err(RpcError::Unavailable {
+                tried: vec![Tried {
+                    host: self.endpoints[index].host.clone(),
+                    reason,
+                }],
+            }),
+            Attempt::WrongChain(reported) => Err(self.stop(index, reported)),
+            Attempt::Substantive(message) => Err(RpcError::Substantive { message }),
+        }
+    }
+
+    /// The error that stopped the call, if an endpoint reported another chain.
+    fn check_stopped(&self) -> Result<(), RpcError> {
+        match &self.stopped {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
+    }
+
+    /// Stops the call: endpoint `index` reported the chain `reported`.
+    fn stop(&mut self, index: usize, reported: u64) -> RpcError {
+        let error = RpcError::WrongChain {
+            host: self.endpoints[index].host.clone(),
+            reported,
+        };
+        self.stopped = Some(error.clone());
+        error
+    }
+
+    /// One request to one endpoint, after checking its chain id once.
+    fn attempt<T>(
+        &mut self,
+        index: usize,
+        method: &str,
+        params: &Value,
+        decode: &impl Fn(&Value) -> Option<T>,
+    ) -> Attempt<T> {
+        if !self.endpoints[index].checked {
+            match self.request(index, "eth_chainId", &json!([])) {
+                Ok(Ok(result)) => match parse_quantity_u64(&result) {
+                    Some(id) if id == self.chain_id => self.endpoints[index].checked = true,
+                    Some(id) => return Attempt::WrongChain(id),
+                    None => return Attempt::Unusable("the chain id is not a number".to_owned()),
+                },
+                Ok(Err(error)) => return error_attempt(&error),
+                Err(reason) => return Attempt::Unusable(reason),
+            }
+        }
+        match self.request(index, method, params) {
+            Ok(Ok(result)) => match decode(&result) {
+                Some(value) => Attempt::Answer(value),
+                None => Attempt::Unusable(format!("the answer to {method} is not usable")),
+            },
+            Ok(Err(error)) => error_attempt(&error),
+            Err(reason) => Attempt::Unusable(reason),
+        }
+    }
+
+    /// Sends one JSON-RPC request. Returns the `result` or the `error`
+    /// object, or the reason why there is neither.
+    fn request(
+        &self,
+        index: usize,
+        method: &str,
+        params: &Value,
+    ) -> Result<Result<Value, Value>, String> {
+        if Instant::now() >= self.deadline {
+            return Err("not asked: the time of the call ran out".to_owned());
+        }
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        let sent = self
+            .agent
+            .post(&self.endpoints[index].url)
+            .header("content-type", "application/json")
+            .send(body.to_string());
+        let mut response = sent.map_err(|error| transport_reason(&error))?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            return Err(format!("HTTP status {status}"));
+        }
+        let text = response
+            .body_mut()
+            .with_config()
+            .limit(MAX_BODY)
+            .read_to_string()
+            .map_err(|error| transport_reason(&error))?;
+        let answer: Value =
+            serde_json::from_str(&text).map_err(|_| "the answer is not JSON".to_owned())?;
+        let Some(object) = answer.as_object() else {
+            return Err("the answer is not a JSON-RPC object".to_owned());
+        };
+        if let Some(error) = object.get("error") {
+            return Ok(Err(error.clone()));
+        }
+        match object.get("result") {
+            Some(result) => Ok(Ok(result.clone())),
+            None => Err("the answer has neither result nor error".to_owned()),
+        }
+    }
+}
+
+/// The attempt that a JSON-RPC `error` object stands for.
+fn error_attempt<T>(error: &Value) -> Attempt<T> {
+    let code = error.get("code").and_then(Value::as_i64);
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let lower = message.to_ascii_lowercase();
+    // Code 3 is the execution error of a reverted call (EIP-1474 and the
+    // execution API); nodes that use another code still say "revert".
+    if code == Some(3) || lower.contains("revert") || lower.contains("insufficient funds") {
+        return Attempt::Substantive(output::node_message(message));
+    }
+    let code = code.map_or_else(|| "without a code".to_owned(), |code| code.to_string());
+    Attempt::Unusable(output::node_message(&format!(
+        "JSON-RPC error {code}: {message}"
+    )))
+}
+
+/// A short reason for a transport failure. It names no part of the URL.
+fn transport_reason(error: &ureq::Error) -> String {
+    match error {
+        ureq::Error::Timeout(_) => "no answer in time".to_owned(),
+        ureq::Error::HostNotFound => "host not found".to_owned(),
+        ureq::Error::ConnectionFailed => "connection failed".to_owned(),
+        ureq::Error::Io(io) => format!("connection failed: {}", io.kind()),
+        ureq::Error::Tls(_) | ureq::Error::Rustls(_) | ureq::Error::Pem(_) => {
+            "TLS failed".to_owned()
+        }
+        ureq::Error::BodyExceedsLimit(_) => "the answer is too large".to_owned(),
+        ureq::Error::ConnectProxyFailed(_) | ureq::Error::InvalidProxyUrl => {
+            "the proxy failed".to_owned()
+        }
+        _ => "the request failed".to_owned(),
+    }
+}
+
+/// Parses a JSON-RPC quantity (`"0x..."`, without leading zeros required)
+/// that fits in 64 bits.
+pub fn parse_quantity_u64(value: &Value) -> Option<u64> {
+    let digits = value.as_str()?.strip_prefix("0x")?;
+    if digits.is_empty() || digits.len() > 16 {
+        return None;
+    }
+    u64::from_str_radix(digits, 16).ok()
+}
+
+/// Parses a JSON-RPC quantity of up to 256 bits.
+pub fn parse_quantity_u256(value: &Value) -> Option<alloy_primitives::U256> {
+    let digits = value.as_str()?.strip_prefix("0x")?;
+    if digits.is_empty() || digits.len() > 64 {
+        return None;
+    }
+    alloy_primitives::U256::from_str_radix(digits, 16).ok()
+}
+
+/// Parses JSON-RPC data (`"0x..."`, an even number of hexadecimal digits).
+pub fn parse_data(value: &Value) -> Option<Vec<u8>> {
+    let digits = value.as_str()?.strip_prefix("0x")?;
+    alloy_primitives::hex::decode(digits).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quantities_and_data() {
+        assert_eq!(parse_quantity_u64(&json!("0x2105")), Some(8453));
+        assert_eq!(parse_quantity_u64(&json!("0x0")), Some(0));
+        for bad in [json!("2105"), json!("0x"), json!(8453), json!("0xg")] {
+            assert_eq!(parse_quantity_u64(&bad), None, "{bad}");
+        }
+        assert_eq!(
+            parse_quantity_u256(&json!("0xde0b6b3a7640000")),
+            Some(alloy_primitives::U256::from(1_000_000_000_000_000_000u64))
+        );
+        assert_eq!(parse_data(&json!("0x")), Some(vec![]));
+        assert_eq!(parse_data(&json!("0x0a0b")), Some(vec![10, 11]));
+        assert_eq!(parse_data(&json!("0x0")), None);
+    }
+
+    #[test]
+    fn json_rpc_errors_are_substantive_only_for_reverts_and_missing_funds() {
+        let cases = [
+            (json!({"code": 3, "message": "execution reverted"}), true),
+            (
+                json!({"code": -32000, "message": "execution reverted"}),
+                true,
+            ),
+            (
+                json!({"code": -32000, "message": "insufficient funds for gas * price + value"}),
+                true,
+            ),
+            (
+                json!({"code": -32601, "message": "the method does not exist"}),
+                false,
+            ),
+            (json!({"code": -32005, "message": "rate limit"}), false),
+            (json!({"message": "no code"}), false),
+        ];
+        for (error, substantive) in cases {
+            let attempt: Attempt<()> = error_attempt(&error);
+            assert_eq!(
+                matches!(attempt, Attempt::Substantive(_)),
+                substantive,
+                "{error}"
+            );
+        }
+    }
+}

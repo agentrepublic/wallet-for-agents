@@ -4,11 +4,11 @@ mod common;
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
-use common::{BINARY, Call, check_output, run_command};
+use common::stub::{Reply, Stub};
+use common::{BINARY, Call, PROXY_VARIABLES, Scratch, check_output, run_command};
 use serde_json::Value;
 
 const KEY_ENV: &str = "WALLET_FOR_AGENTS_KEY";
@@ -29,32 +29,6 @@ const KNOWN_PAIRS: [(&str, &str); 2] = [
 
 /// The order of the secp256k1 curve; this number and above are not keys.
 const CURVE_ORDER: &str = "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141";
-
-/// A temporary folder for one test, removed when the test ends.
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new(name: &str) -> Scratch {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let number = NEXT.fetch_add(1, Ordering::SeqCst);
-        let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("keys-{name}-{}-{number}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("the scratch folder is created");
-        Scratch(path)
-    }
-
-    /// A data directory inside the scratch folder; it does not exist yet.
-    fn home(&self, name: &str) -> PathBuf {
-        self.0.join(name)
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 /// A command of the binary with `--home` and without the key variable,
 /// unless `key` gives its value.
@@ -537,24 +511,28 @@ fn permission_warnings_give_a_shell_command_that_works_for_any_path() {
 }
 
 #[test]
-fn address_works_when_the_network_is_unreachable() {
+fn address_without_a_chain_makes_no_network_request() {
     let scratch = Scratch::new("offline");
     let home = scratch.home("wallet");
     let created = call("init", &home, None);
-    let mut process = wallet("address", &home, None);
-    // Every proxy points to a closed local port.
-    for name in [
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "http_proxy",
-        "https_proxy",
-        "all_proxy",
-    ] {
-        process.env(name, "http://127.0.0.1:9");
-    }
-    let call = run_command(&mut process);
-    assert_eq!(call.data()["address"], created.data()["address"]);
+    // Every proxy variable points to a stub that records what reaches it.
+    let proxy = Stub::start(|_| Reply::Error(-32601, "method not found".to_owned()));
+    let through_proxy = |args: &[&str]| {
+        let mut process = wallet("address", &home, None);
+        process.args(args);
+        for name in PROXY_VARIABLES {
+            process.env(name, proxy.url());
+        }
+        run_command(&mut process)
+    };
+    let shown = through_proxy(&[]);
+    assert_eq!(shown.data()["address"], created.data()["address"]);
+    assert!(proxy.requests().is_empty(), "{:?}", proxy.requests());
+
+    // Control: a call that does use the network reaches the same proxy.
+    let on_chain = through_proxy(&["--chain", "ethereum", "--rpc", "http://rpc.invalid/"]);
+    assert_eq!(on_chain.data()["address"], created.data()["address"]);
+    assert!(!proxy.requests().is_empty());
 }
 
 #[test]

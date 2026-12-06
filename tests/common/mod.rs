@@ -7,9 +7,15 @@
 // Each test file uses its own part of these helpers.
 #![allow(dead_code)]
 
+pub mod node;
+pub mod stub;
+
 use std::ffi::OsStr;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{Map, Value};
 
@@ -37,6 +43,72 @@ impl Call {
         assert!(!self.is_ok(), "expected failure, got {}", self.envelope);
         &self.envelope["error"]
     }
+}
+
+/// A temporary folder for one test, removed when the test ends.
+pub struct Scratch(pub PathBuf);
+
+impl Scratch {
+    pub fn new(name: &str) -> Scratch {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let number = NEXT.fetch_add(1, Ordering::SeqCst);
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("{name}-{}-{number}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("the scratch folder is created");
+        Scratch(path)
+    }
+
+    /// A data directory inside the scratch folder; it does not exist yet.
+    pub fn home(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The proxy variables that the HTTP client of the binary reads.
+pub const PROXY_VARIABLES: [&str; 6] = [
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+];
+
+/// A command of the binary with `args`, without the key variable and
+/// without proxy variables, so that local test endpoints are reached
+/// directly.
+pub fn command<I, S>(args: I) -> Command
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut process = Command::new(BINARY);
+    process.args(args).env_remove("WALLET_FOR_AGENTS_KEY");
+    for name in PROXY_VARIABLES {
+        process.env_remove(name);
+    }
+    process
+}
+
+/// Creates a wallet in a new data directory of `scratch`; returns the
+/// directory and the address.
+pub fn new_wallet(scratch: &Scratch) -> (PathBuf, String) {
+    let home = scratch.home("wallet");
+    let call = run_command(command(["init", "--home"]).arg(&home));
+    let address = call.data()["address"].as_str().unwrap().to_owned();
+    (home, address)
+}
+
+/// Runs the binary with `args` and `--home <home>`.
+pub fn run_in<S: AsRef<OsStr>>(home: &Path, args: &[S]) -> Call {
+    run_command(command(args).arg("--home").arg(home))
 }
 
 /// The path of the built binary.
