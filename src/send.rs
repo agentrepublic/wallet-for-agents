@@ -423,7 +423,7 @@ impl Call<'_> {
                     index,
                     "eth_getTransactionReceipt",
                     json!([hash]),
-                    tx::parse_receipt,
+                    |value| tx::parse_receipt(hash, value),
                 ) {
                     Ok(Some(receipt)) => {
                         return Ok(Found::Receipt {

@@ -489,7 +489,7 @@ fn waits_continue_through_temporary_rpc_failures() {
     );
 
     let hash = format!("0x{}", "ef".repeat(32));
-    let receipt = json!({"blockNumber": "0x5", "status": "0x1"});
+    let receipt = json!({"transactionHash": hash, "blockNumber": "0x5", "status": "0x1"});
     let stub = Stub::chain(1, {
         let seen = std::sync::atomic::AtomicUsize::new(0);
         move |request| match request.method.as_str() {

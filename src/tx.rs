@@ -174,13 +174,21 @@ pub struct Receipt {
     pub fee: Option<U256>,
 }
 
-/// Parses an answer to `eth_getTransactionReceipt`: `Some(None)` for
-/// `null`, `None` when the answer is not usable.
-pub fn parse_receipt(value: &Value) -> Option<Option<Receipt>> {
+/// Parses an answer to `eth_getTransactionReceipt` for `hash`: `Some(None)`
+/// for `null`, `None` when the answer is not usable. A receipt is usable
+/// only when its `transactionHash` is `hash`, in any case of the letters.
+pub fn parse_receipt(hash: &str, value: &Value) -> Option<Option<Receipt>> {
     if value.is_null() {
         return Some(None);
     }
     let receipt = value.as_object()?;
+    if !receipt
+        .get("transactionHash")?
+        .as_str()?
+        .eq_ignore_ascii_case(hash)
+    {
+        return None;
+    }
     let block = rpc::parse_quantity_u64(receipt.get("blockNumber")?)?;
     let success = match receipt.get("status")?.as_str()? {
         "0x1" => true,
@@ -208,7 +216,9 @@ pub fn parse_receipt(value: &Value) -> Option<Option<Receipt>> {
 /// endpoint that showed it. An answer `null` from one endpoint is not
 /// final: the next one is asked.
 pub fn find_receipt(client: &mut Client, hash: &str) -> Result<Option<(usize, Receipt)>, RpcError> {
-    client.search("eth_getTransactionReceipt", json!([hash]), parse_receipt)
+    client.search("eth_getTransactionReceipt", json!([hash]), |value| {
+        parse_receipt(hash, value)
+    })
 }
 
 /// The confirmations of a receipt in `block`, counted on endpoint `index`:
@@ -274,6 +284,48 @@ mod tests {
             keccak256("getL1FeeUpperBound(uint256)")[..4]
         );
         assert_eq!(OPERATOR_FEE, keccak256("getOperatorFee(uint256)")[..4]);
+    }
+
+    #[test]
+    fn receipt_counts_only_for_the_hash_that_was_asked() {
+        let hash = format!("0x{}", "ab".repeat(32));
+        let receipt = |transaction_hash: Value| {
+            json!({
+                "transactionHash": transaction_hash,
+                "blockNumber": "0x10",
+                "status": "0x1",
+                "gasUsed": "0x5208",
+                "effectiveGasPrice": "0x3b9aca00",
+            })
+        };
+        let expected = Receipt {
+            block: 16,
+            success: true,
+            fee: Some(U256::from(21_000_000_000_000_u64)),
+        };
+        assert_eq!(
+            parse_receipt(&hash, &receipt(json!(hash))),
+            Some(Some(expected.clone()))
+        );
+        assert_eq!(
+            parse_receipt(
+                &hash,
+                &receipt(json!(hash.to_uppercase().replace("0X", "0x")))
+            ),
+            Some(Some(expected))
+        );
+        assert_eq!(parse_receipt(&hash, &Value::Null), Some(None));
+        let other = format!("0x{}", "11".repeat(32));
+        for unusable in [json!(other), json!(null), json!(7), json!("")] {
+            assert_eq!(
+                parse_receipt(&hash, &receipt(unusable.clone())),
+                None,
+                "{unusable}"
+            );
+        }
+        let mut without = receipt(json!(hash));
+        without.as_object_mut().unwrap().remove("transactionHash");
+        assert_eq!(parse_receipt(&hash, &without), None);
     }
 
     #[test]

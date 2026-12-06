@@ -2089,3 +2089,33 @@ fn nonce_of_a_new_payment_follows_the_log_when_every_endpoint_lags() {
     assert_eq!(second.data()["nonce"], 1);
     assert_eq!(balance(&anvil, &to), 2 * MILLI);
 }
+
+#[test]
+fn receipt_of_another_transaction_does_not_settle_the_payment() {
+    let anvil = Anvil::start(CHAIN, &["--no-mining"]);
+    let wallet = Wallet::new("foreign-receipt");
+    anvil.set_balance(&wallet.address, ETHER);
+    let to = recipient(94);
+    let first = wallet.library(&[relay(&anvil.url).url()], false, &to, MILLI, SHORT);
+    assert_eq!(first["data"]["status"], "unknown", "{first}");
+
+    // The endpoint answers every request for a receipt with the receipt of
+    // another transaction.
+    let confused = proxy(&anvil.url, |request| {
+        (request.method == "eth_getTransactionReceipt").then(|| {
+            Reply::Result(json!({
+                "transactionHash": format!("0x{}", "11".repeat(32)),
+                "blockNumber": "0x1",
+                "status": "0x1",
+                "gasUsed": "0x5208",
+                "effectiveGasPrice": "0x3b9aca00",
+            }))
+        })
+    });
+    let second = wallet.library(&[confused.url()], false, &to, MILLI, SHORT);
+    assert_eq!(second["data"]["status"], "unknown", "{second}");
+    assert_eq!(
+        wallet.events(),
+        [(1, "signed".into()), (1, "accepted".into())]
+    );
+}
