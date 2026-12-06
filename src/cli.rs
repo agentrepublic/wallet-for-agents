@@ -17,6 +17,7 @@ use crate::erc20::{self, Asset, TokenError};
 use crate::keys::{self, KeyError, Wallet};
 use crate::output::{self, ErrorCode, Failure, Response, Warning, WarningCode};
 use crate::rpc::{Client, RpcError};
+use crate::send;
 use crate::sends;
 use crate::tx::{self, BudgetError, Status};
 
@@ -162,6 +163,43 @@ pub fn command() -> Command {
                 .arg(timeout_arg()),
         )
         .subcommand(
+            Command::new("send")
+                .about(
+                    "Send the native coin. A repeat of the same command continues the same \
+                     payment and never pays twice",
+                )
+                .arg(chain_arg(true))
+                .arg(
+                    Arg::new("to")
+                        .long("to")
+                        .value_name("ADDRESS")
+                        .required(true)
+                        .help("The recipient: 0x and 40 hexadecimal digits"),
+                )
+                .arg(
+                    Arg::new("amount")
+                        .long("amount")
+                        .value_name("AMOUNT")
+                        .required(true)
+                        .allow_hyphen_values(true)
+                        .help("The amount in units of the coin, such as 0.01"),
+                )
+                .arg(
+                    Arg::new("dry-run")
+                        .long("dry-run")
+                        .action(ArgAction::SetTrue)
+                        .help("Check and calculate without signing, sending or writing anything"),
+                )
+                .arg(
+                    Arg::new("confirm")
+                        .long("confirm")
+                        .value_name("CASE")
+                        .help("Allow a stop that the wallet asks to confirm: duplicate:<hash>"),
+                )
+                .arg(rpc_arg())
+                .arg(timeout_arg()),
+        )
+        .subcommand(
             Command::new("version").about("Print the version, target and commit of this build"),
         )
         .subcommand(Command::new("schema").about(
@@ -196,6 +234,7 @@ where
         (Some(("address", sub)), false) => address(sub),
         (Some(("balance", sub)), false) => balance(sub),
         (Some(("tx", sub)), false) => tx(sub),
+        (Some(("send", sub)), false) => send(sub),
         (Some(("help", help_matches)), false) => help(
             help_matches
                 .get_one::<String>("command")
@@ -360,7 +399,7 @@ fn home(matches: &ArgMatches) -> Result<PathBuf, Failure> {
     Ok(absolute)
 }
 
-fn key_failure(error: KeyError) -> Failure {
+pub fn key_failure(error: KeyError) -> Failure {
     match error {
         KeyError::NoWallet { file } => Failure::new(
             ErrorCode::NoWallet,
@@ -636,11 +675,11 @@ pub fn parse_amount(text: &str, decimals: u8) -> Option<U256> {
     (units > U256::ZERO).then_some(units)
 }
 
-fn invalid_amount(decimals: u8) -> Failure {
+fn invalid_amount(flag: &str, decimals: u8) -> Failure {
     Failure::new(
         ErrorCode::InvalidAmount,
         format!(
-            "--min must be a number above zero, such as 1.5, with at most {decimals} digits \
+            "{flag} must be a number above zero, such as 1.5, with at most {decimals} digits \
              after the point"
         ),
         "write digits with an optional point; no sign, exponent, spaces or commas",
@@ -937,7 +976,7 @@ fn failure_json(failure: &Failure) -> Value {
 
 /// Sleeps until the next poll. Returns `false` when the deadline has
 /// passed, so that no new request starts.
-fn pause(deadline: Instant) -> bool {
+pub fn pause(deadline: Instant) -> bool {
     let now = Instant::now();
     if now >= deadline {
         return false;
@@ -966,7 +1005,7 @@ fn wait_for_balance(
     let mut threshold = match &asset {
         Some(asset) => match parse_amount(min, asset.decimals()) {
             Some(units) => Some(units),
-            None => return Response::failure(invalid_amount(asset.decimals())),
+            None => return Response::failure(invalid_amount("--min", asset.decimals())),
         },
         None => None,
     };
@@ -978,7 +1017,9 @@ fn wait_for_balance(
                 Ok(resolved) => {
                     match parse_amount(min, resolved.decimals()) {
                         Some(units) => threshold = Some(units),
-                        None => return Response::failure(invalid_amount(resolved.decimals())),
+                        None => {
+                            return Response::failure(invalid_amount("--min", resolved.decimals()));
+                        }
                     }
                     asset = Some(resolved);
                 }
@@ -1035,6 +1076,89 @@ fn wait_response(
         "chains": [{"chain": chain.caip2(), "balances": [asset.amount(units)]}],
         "wait": {"reached": reached, "min": asset.amount(min)},
     }))
+}
+
+/// The prefix of `--confirm` that allows a repeat of a done payment.
+const CONFIRM_DUPLICATE: &str = "duplicate:";
+
+fn send(matches: &ArgMatches) -> Response {
+    match send_request(matches) {
+        Ok(request) => send::send(&request),
+        Err(failure) => Response::failure(failure),
+    }
+}
+
+fn send_request(matches: &ArgMatches) -> Result<send::Request, Failure> {
+    let network = network(matches)?.ok_or_else(|| {
+        Failure::new(
+            ErrorCode::Usage,
+            "send needs --chain",
+            format!("run: {NAME} send --help"),
+        )
+    })?;
+    let home = home(matches)?;
+    let env_key = std::env::var_os(keys::KEY_ENV);
+    let text = |name: &str| {
+        matches
+            .get_one::<String>(name)
+            .map(String::as_str)
+            .unwrap_or_default()
+    };
+    // A wallet key has the form of a hash. Passed by mistake, it must reach
+    // neither a node nor the output.
+    let confirm_duplicate = match matches.get_one::<String>("confirm") {
+        None => None,
+        Some(case) => {
+            let hash = case.strip_prefix(CONFIRM_DUPLICATE).filter(|hash| {
+                hash.strip_prefix("0x").is_some_and(|digits| {
+                    digits.len() == 64 && digits.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+            });
+            let Some(hash) = hash else {
+                return Err(Failure::new(
+                    ErrorCode::Usage,
+                    "unknown --confirm case; the only case is duplicate:<hash>",
+                    format!("run: {NAME} send --help"),
+                ));
+            };
+            if keys::is_wallet_key(hash, Some(&home), env_key.clone()) {
+                return Err(Failure::new(
+                    ErrorCode::Usage,
+                    "the value is the wallet key, not a transaction hash; nothing was sent",
+                    format!("pass the hash that DUPLICATE_PAYMENT names; run: {NAME} send --help"),
+                ));
+            }
+            Some(hash.to_ascii_lowercase())
+        }
+    };
+    let to = parse_address(text("to")).ok_or_else(|| {
+        Failure::new(
+            ErrorCode::InvalidAddress,
+            "--to is not a valid address",
+            "an address is 0x and 40 hexadecimal digits; mixed case must carry a valid EIP-55 \
+             checksum",
+        )
+    })?;
+    if text("amount") == "all" {
+        return Err(Failure::new(
+            ErrorCode::Usage,
+            "--amount all is not supported by this version",
+            "pass the amount as a number, such as 0.01",
+        ));
+    }
+    let units = parse_amount(text("amount"), chains::NATIVE_DECIMALS)
+        .ok_or_else(|| invalid_amount("--amount", chains::NATIVE_DECIMALS))?;
+    Ok(send::Request {
+        table_endpoints: matches.get_one::<String>("rpc").is_none(),
+        network,
+        home,
+        env_key,
+        to,
+        units,
+        dry_run: matches.get_flag("dry-run"),
+        confirm_duplicate,
+        deadline: deadline(matches),
+    })
 }
 
 fn tx(matches: &ArgMatches) -> Response {

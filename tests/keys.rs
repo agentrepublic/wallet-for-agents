@@ -7,11 +7,15 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use common::node::Anvil;
 use common::stub::{Reply, Stub, closed_url};
 use common::{BINARY, Call, PROXY_VARIABLES, Scratch, check_output, run_command};
 use serde_json::Value;
 
 const KEY_ENV: &str = "WALLET_FOR_AGENTS_KEY";
+
+/// A recipient for test payments.
+const RECIPIENT: &str = "0x000000000000000000000000000000000000dEaD";
 
 /// Publicly known development keys of the local test node `anvil`
 /// (Foundry), with their addresses as Foundry lists them. They never hold
@@ -312,21 +316,45 @@ fn contains_key(text: &str, digits: &str) -> bool {
     text.contains(&digits.to_lowercase()) || text.contains(&digits.to_uppercase())
 }
 
-/// Checks that no output of `call` and no file in `home` other than the key
-/// file contains `digits`.
+/// Checks that no output of `call` and no file under `home` other than the
+/// key file contains `digits`; the files of subdirectories are read too.
 fn check_not_printed(call: &Call, home: &Path, digits: &str, what: &str) {
     assert!(!contains_key(&call.stdout, digits), "stdout: {what}");
     assert!(!contains_key(&call.stderr, digits), "stderr: {what}");
     if home.is_dir() {
-        for name in entries(home) {
-            if name == "key" {
-                continue;
+        let mut pending = vec![home.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            for name in entries(&dir) {
+                let path = dir.join(&name);
+                if path == home.join("key") {
+                    continue;
+                }
+                if path.is_dir() {
+                    pending.push(path);
+                    continue;
+                }
+                let content = fs::read(&path).unwrap();
+                let content = String::from_utf8_lossy(&content);
+                assert!(
+                    !contains_key(&content, digits),
+                    "file {}: {what}",
+                    path.display()
+                );
             }
-            let content = fs::read(home.join(&name)).unwrap();
-            let content = String::from_utf8_lossy(&content);
-            assert!(!contains_key(&content, digits), "file {name}: {what}");
         }
     }
+}
+
+/// A `send` of the binary to `node` with `--home` and the key variable
+/// `key`, without proxy variables.
+fn send(home: &Path, key: Option<&str>, node: &str, args: &[&str]) -> Call {
+    let mut process = wallet("send", home, key);
+    process.args(["--chain", "31337", "--rpc", node, "--timeout", "20"]);
+    process.args(args);
+    for name in PROXY_VARIABLES {
+        process.env_remove(name);
+    }
+    run_command(&mut process)
 }
 
 #[test]
@@ -369,7 +397,7 @@ fn key_is_never_printed() {
 
     // Commands that do not use the key, run with the variable set to a
     // valid and to an invalid key, with and without 0x.
-    let other_commands: [&[&str]; 7] = [
+    let other_commands: [&[&str]; 8] = [
         &["version"],
         &["--version"],
         &["schema"],
@@ -377,6 +405,7 @@ fn key_is_never_printed() {
         &["help", "init"],
         &["init", "--help"],
         &["address", "--help"],
+        &["send", "--help"],
     ];
     for args in other_commands {
         for (value, digits) in [
@@ -392,6 +421,51 @@ fn key_is_never_printed() {
             check_not_printed(&call, &home, digits, &format!("{args:?} with the variable"));
         }
     }
+
+    // Sends sign with the key and write the log of sends: with the key file
+    // and with the variable, with and without 0x; a dry run and a payment.
+    let node = Anvil::start(31337, &[]);
+    let paying = scratch.home("paying");
+    let created = crate::call("init", &paying, None);
+    let paying_address = created.data()["address"].as_str().unwrap().to_owned();
+    node.set_balance(&paying_address, 10u128.pow(18));
+    let paying_text = fs::read_to_string(paying.join("key")).unwrap();
+    let paying_digits = paying_text.trim().trim_start_matches("0x").to_owned();
+    let with_0x = format!("0x{key}");
+    let keys: [(Option<&str>, &str); 3] = [
+        (None, &paying_digits),
+        (Some(key), key),
+        (Some(&with_0x), key),
+    ];
+    for (number, (variable, digits)) in keys.into_iter().enumerate() {
+        let amount = format!("0.00{}", number + 1);
+        for extra in [&["--dry-run"][..], &[]] {
+            let mut args = vec!["--to", RECIPIENT, "--amount", &amount];
+            args.extend_from_slice(extra);
+            let answer = send(&paying, variable, &node.url, &args);
+            assert!(answer.is_ok(), "{}", answer.envelope);
+            check_not_printed(&answer, &paying, digits, &format!("send {args:?}"));
+        }
+    }
+    let answer = send(
+        &paying,
+        Some(invalid),
+        &node.url,
+        &["--to", RECIPIENT, "--amount", "1"],
+    );
+    assert_eq!(answer.error()["code"], "INVALID_KEY");
+    check_not_printed(&answer, &paying, invalid, "send with an invalid variable");
+    // Control: the logs of both keys hold signed transactions.
+    let logs = entries(&paying.join("sends"));
+    let signed: usize = logs
+        .iter()
+        .filter(|name| name.ends_with(".jsonl"))
+        .map(|name| {
+            let text = fs::read_to_string(paying.join("sends").join(name)).unwrap();
+            text.matches("\"raw\"").count()
+        })
+        .sum();
+    assert_eq!(signed, 3, "{logs:?}");
 
     // An invalid key file whose text is almost a key.
     let broken = scratch.home("broken");
@@ -550,7 +624,8 @@ fn key_in_chain_token_or_hash_arguments_is_not_printed() {
         (key.to_owned(), "UNKNOWN_TOKEN"),
         (format!("0x{key}"), "INVALID_ADDRESS"),
     ] {
-        let cases: [(Vec<&str>, &str); 5] = [
+        let confirm = format!("duplicate:{value}");
+        let cases: [(Vec<&str>, &str); 9] = [
             (vec!["balance", "--chain", &value], "UNKNOWN_CHAIN"),
             (vec!["address", "--chain", &value], "UNKNOWN_CHAIN"),
             (vec!["tx", &hash, "--chain", &value], "UNKNOWN_CHAIN"),
@@ -562,6 +637,41 @@ fn key_in_chain_token_or_hash_arguments_is_not_printed() {
             ),
             (
                 vec!["tx", &value, "--chain", "1", "--rpc", &nowhere],
+                "USAGE",
+            ),
+            (
+                vec![
+                    "send", "--chain", &value, "--to", RECIPIENT, "--amount", "1",
+                ],
+                "UNKNOWN_CHAIN",
+            ),
+            (
+                vec![
+                    "send", "--chain", "1", "--rpc", &nowhere, "--to", &value, "--amount", "1",
+                ],
+                "INVALID_ADDRESS",
+            ),
+            (
+                vec![
+                    "send", "--chain", "1", "--rpc", &nowhere, "--to", RECIPIENT, "--amount",
+                    &value,
+                ],
+                "INVALID_AMOUNT",
+            ),
+            (
+                vec![
+                    "send",
+                    "--chain",
+                    "1",
+                    "--rpc",
+                    &nowhere,
+                    "--to",
+                    RECIPIENT,
+                    "--amount",
+                    "1",
+                    "--confirm",
+                    &confirm,
+                ],
                 "USAGE",
             ),
         ];
@@ -617,11 +727,24 @@ fn wallet_key_given_as_a_transaction_hash_is_refused_and_not_sent() {
         (&created, None, &created_key),
         (&bare, None, bare_key),
     ];
+    let confirm = |home: &Path, key: Option<&str>, hash: &str| {
+        let mut process = wallet("send", home, key);
+        process.args(["--chain", "1", "--rpc", &node.url(), "--to", RECIPIENT]);
+        process.args(["--amount", "1", "--dry-run", "--confirm"]);
+        process.arg(format!("duplicate:{hash}"));
+        for name in PROXY_VARIABLES {
+            process.env_remove(name);
+        }
+        run_command(&mut process)
+    };
     for (home, variable, key) in cases {
         for hash in [format!("0x{key}"), format!("0x{}", key.to_uppercase())] {
             let call = tx(home, variable, &hash);
             assert_eq!(call.error()["code"], "USAGE", "{hash}");
             check_not_printed(&call, home, key, &format!("tx {hash}"));
+            let call = confirm(home, variable, &hash);
+            assert_eq!(call.error()["code"], "USAGE", "{hash}");
+            check_not_printed(&call, home, key, &format!("send --confirm {hash}"));
         }
     }
     assert!(node.requests().is_empty(), "{:?}", node.methods());
@@ -631,6 +754,10 @@ fn wallet_key_given_as_a_transaction_hash_is_refused_and_not_sent() {
     let call = tx(&created, Some(env_key), &other);
     assert_eq!(call.data()["hash"], other.as_str());
     assert!(!node.requests().is_empty());
+    let before = node.requests().len();
+    let call = confirm(&created, Some(env_key), &other);
+    assert_ne!(call.envelope["error"]["code"], "USAGE", "{}", call.envelope);
+    assert!(node.requests().len() > before);
 }
 
 #[test]

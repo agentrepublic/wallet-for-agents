@@ -8,6 +8,7 @@ pub mod erc20;
 pub mod keys;
 pub mod output;
 pub mod rpc;
+pub mod send;
 pub mod sends;
 pub mod tx;
 
