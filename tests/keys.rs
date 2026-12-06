@@ -7,7 +7,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use common::stub::{Reply, Stub};
+use common::stub::{Reply, Stub, closed_url};
 use common::{BINARY, Call, PROXY_VARIABLES, Scratch, check_output, run_command};
 use serde_json::Value;
 
@@ -533,6 +533,51 @@ fn address_without_a_chain_makes_no_network_request() {
     let on_chain = through_proxy(&["--chain", "ethereum", "--rpc", "http://rpc.invalid/"]);
     assert_eq!(on_chain.data()["address"], created.data()["address"]);
     assert!(!proxy.requests().is_empty());
+}
+
+#[test]
+fn key_in_chain_token_or_hash_arguments_is_not_printed() {
+    let scratch = Scratch::new("key-arguments");
+    let home = scratch.home("wallet");
+    call("init", &home, None);
+    // The key is the wallet key of the variable, so that a hash of its form
+    // is refused as well. Nothing listens at the endpoint.
+    let (key, _) = KNOWN_PAIRS[1];
+    let nowhere = closed_url();
+    let hash = format!("0x{}", "ab".repeat(32));
+    // (value, the error code of --token with it)
+    for (value, token_code) in [
+        (key.to_owned(), "UNKNOWN_TOKEN"),
+        (format!("0x{key}"), "INVALID_ADDRESS"),
+    ] {
+        let cases: [(Vec<&str>, &str); 5] = [
+            (vec!["balance", "--chain", &value], "UNKNOWN_CHAIN"),
+            (vec!["address", "--chain", &value], "UNKNOWN_CHAIN"),
+            (vec!["tx", &hash, "--chain", &value], "UNKNOWN_CHAIN"),
+            (
+                vec![
+                    "balance", "--chain", "1", "--token", &value, "--rpc", &nowhere,
+                ],
+                token_code,
+            ),
+            (
+                vec!["tx", &value, "--chain", "1", "--rpc", &nowhere],
+                "USAGE",
+            ),
+        ];
+        for (args, code) in cases {
+            // Control: the arguments carry the key.
+            assert!(contains_key(&args.join(" "), key));
+            let mut process = wallet(args[0], &home, Some(key));
+            process.args(&args[1..]);
+            for name in PROXY_VARIABLES {
+                process.env_remove(name);
+            }
+            let call = run_command(&mut process);
+            assert_eq!(call.error()["code"], code, "{args:?}");
+            check_not_printed(&call, &home, key, &format!("{args:?}"));
+        }
+    }
 }
 
 #[test]
