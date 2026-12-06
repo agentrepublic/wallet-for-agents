@@ -4,7 +4,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -69,13 +69,47 @@ impl Anvil {
         self.call("anvil_setBalance", json!([address, format!("{wei:#x}")]));
     }
 
-    /// Sends wei from the development account; returns the hash.
+    /// Sends wei from the development account and waits until its block is
+    /// visible; returns the hash.
     pub fn send(&self, to: &str, wei: u128) -> String {
-        let hash = self.call(
-            "eth_sendTransaction",
-            json!([{"from": DEV_ACCOUNT, "to": to, "value": format!("{wei:#x}")}]),
-        );
+        self.send_transaction(json!({"from": DEV_ACCOUNT, "to": to, "value": format!("{wei:#x}")}))
+    }
+
+    /// Sends a transaction with `eth_sendTransaction` and waits until its
+    /// block is visible; returns the hash. With automatic mining, `anvil`
+    /// answers before the new block shows in `eth_blockNumber`, so a call
+    /// right after it could still see the block before.
+    pub fn send_transaction(&self, transaction: Value) -> String {
+        let hash = self.submit(transaction);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let receipt = self.call("eth_getTransactionReceipt", json!([hash]));
+            if let Some(block) = receipt["blockNumber"].as_str() {
+                let block = u64::from_str_radix(block.trim_start_matches("0x"), 16).unwrap();
+                if self.block_number() >= block {
+                    return hash;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the block of {hash} is not visible after 10 s"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Sends a transaction with `eth_sendTransaction` and returns its hash
+    /// at once, without waiting for a block; for a node that does not mine
+    /// by itself.
+    pub fn submit(&self, transaction: Value) -> String {
+        let hash = self.call("eth_sendTransaction", json!([transaction]));
         hash.as_str().unwrap().to_owned()
+    }
+
+    /// The number of the latest block.
+    pub fn block_number(&self) -> u64 {
+        let number = self.call("eth_blockNumber", json!([]));
+        u64::from_str_radix(number.as_str().unwrap().trim_start_matches("0x"), 16).unwrap()
     }
 
     /// Puts the answering contract at `address`.

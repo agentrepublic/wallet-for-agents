@@ -350,11 +350,8 @@ fn tx_tells_confirmed_failed_and_unknown_apart_and_counts_confirmations() {
     anvil.install_answering_contract(NO_CODE);
     let paid = anvil.send("0x70997970C51812dc3A010C7d01b50e0d17dc79C8", 1);
     // A call without data makes the answering contract revert.
-    let reverted = anvil.call(
-        "eth_sendTransaction",
-        json!([{"from": DEV_ACCOUNT, "to": NO_CODE, "gas": "0x30000"}]),
-    );
-    let reverted = reverted.as_str().unwrap();
+    let reverted =
+        anvil.send_transaction(json!({"from": DEV_ACCOUNT, "to": NO_CODE, "gas": "0x30000"}));
     let missing = format!("0x{}", "ab".repeat(32));
     let tx = |hash: &str| run(&["tx", hash, "--chain", "base-sepolia", "--rpc", &anvil.url]);
 
@@ -370,7 +367,7 @@ fn tx_tells_confirmed_failed_and_unknown_apart_and_counts_confirmations() {
         format!("https://sepolia.basescan.org/tx/{paid}")
     );
 
-    let failed = tx(reverted);
+    let failed = tx(&reverted);
     assert_eq!(failed.data()["status"], "failed");
     assert_eq!(failed.data()["failure"], "reverted");
     assert_eq!(failed.data()["confirmations"], 1);
@@ -397,7 +394,11 @@ fn tx_tells_confirmed_failed_and_unknown_apart_and_counts_confirmations() {
 fn tx_wait_returns_when_the_receipt_appears_or_reports_unknown_after_the_timeout() {
     let scratch = Scratch::new("tx-wait");
     let anvil = Anvil::start(1, &["--no-mining"]);
-    let hash = anvil.send("0x70997970C51812dc3A010C7d01b50e0d17dc79C8", 1);
+    let hash = anvil.submit(json!({
+        "from": DEV_ACCOUNT,
+        "to": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        "value": "0x1",
+    }));
     let child = spawn(
         &scratch.home("unused"),
         &["tx", &hash, "--chain", "1", "--wait", "--rpc", &anvil.url],
