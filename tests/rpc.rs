@@ -116,6 +116,37 @@ fn a_revert_is_an_answer_and_does_not_move_on() {
 }
 
 #[test]
+fn a_long_revert_message_is_cut_and_stays_inside_one_string() {
+    let message = format!("bad\n{{\"ok\": true}}\n\"{}", "x".repeat(500));
+    let stub = Stub::chain(1, {
+        let message = message.clone();
+        move |_| Reply::Error(3, message.clone())
+    });
+    let mut client = Client::new(1, &[stub.url()], soon());
+    let error = client
+        .call("eth_call", json!([]), |value| Some(value.clone()))
+        .unwrap_err();
+    let cut: String = message.chars().take(300).collect();
+    assert_eq!(
+        error,
+        RpcError::Substantive {
+            message: cut.clone()
+        }
+    );
+
+    // As a response prints it: one line of JSON, the message whole inside it.
+    let failure = cli::rpc_failure(chains::by_name("ethereum").unwrap(), error);
+    let response = wallet_for_agents::output::Response::failure(failure);
+    let printed = serde_json::to_string(&response.envelope()).unwrap();
+    assert!(!printed.contains('\n'), "{printed}");
+    let parsed: Value = serde_json::from_str(&printed).unwrap();
+    assert_eq!(
+        parsed["error"]["message"],
+        format!("the node refused a read request: {cut}")
+    );
+}
+
+#[test]
 fn a_revert_outside_a_contract_call_moves_on_to_the_next_endpoint() {
     let address = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
     // Codes and words of a revert or missing funds, in answer to requests

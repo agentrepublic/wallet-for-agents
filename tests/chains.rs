@@ -680,16 +680,26 @@ fn node_messages_reach_the_output_cut_and_inside_one_string() {
     let scratch = Scratch::new("node-message");
     let (home, _) = new_wallet(&scratch);
     let message = format!("bad\n{{\"ok\": true}}\n{}", "x".repeat(400));
-    let stub = Stub::chain(1, {
-        let message = message.clone();
-        move |_| Reply::Error(-32601, message.clone())
-    });
-    let call = run_in(&home, &["balance", "--chain", "1", "--rpc", &stub.url()]);
-    let error = call.error();
-    assert_eq!(error["code"], "RPC_UNAVAILABLE");
-    let reason = error["details"]["tried"][0]["reason"].as_str().unwrap();
-    assert!(reason.contains("bad\n{\"ok\": true}"), "{reason}");
-    assert!(reason.chars().count() <= 300, "{}", reason.chars().count());
+    let hash = format!("0x{}", "ab".repeat(32));
+    // Code 3 marks a revert; outside a contract call it is one more failure
+    // of the endpoint.
+    for code in [-32601, 3] {
+        let stub = Stub::chain(1, {
+            let message = message.clone();
+            move |_| Reply::Error(code, message.clone())
+        });
+        for args in [
+            vec!["balance", "--chain", "1", "--rpc", &stub.url()],
+            vec!["tx", &hash, "--chain", "1", "--rpc", &stub.url()],
+        ] {
+            let call = run_in(&home, &args);
+            let error = call.error();
+            assert_eq!(error["code"], "RPC_UNAVAILABLE", "{args:?}");
+            let reason = error["details"]["tried"][0]["reason"].as_str().unwrap();
+            assert!(reason.contains("bad\n{\"ok\": true}"), "{reason}");
+            assert!(reason.chars().count() <= 300, "{}", reason.chars().count());
+        }
+    }
 }
 
 #[test]
