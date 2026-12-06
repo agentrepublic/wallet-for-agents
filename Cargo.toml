@@ -9,7 +9,9 @@ repository = "https://github.com/agentrepublic/wallet-for-agents"
 readme = "README.md"
 
 [dependencies]
+alloy-consensus = { version = "2.7.0", default-features = false, features = ["std"] }
 alloy-primitives = { version = "1.7.3", default-features = false, features = ["std"] }
+alloy-signer = { version = "2.7.0", default-features = false }
 alloy-signer-local = "2.7.0"
 clap = { version = "4.6.10", default-features = false, features = ["std", "help", "usage", "error-context"] }
 serde = { version = "1.0.229", features = ["derive"] }
