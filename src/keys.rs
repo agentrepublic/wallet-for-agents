@@ -316,7 +316,7 @@ fn sync_dir(dir: &Path) -> Result<(), KeyError> {
         .map_err(io_error("flush the directory", dir))
 }
 
-/// The data directory and the key file, of those that the group or others
+/// Those of the data directory and the key file that the group or others
 /// can access.
 fn exposed(home: &Path, file: &Path) -> Result<Vec<Exposed>, KeyError> {
     let metadata = fs::metadata(home).map_err(io_error("read the data directory", home))?;
