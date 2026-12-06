@@ -105,7 +105,7 @@ fn gas_budget_follows_the_formula_on_answers_recorded_from_three_chains() {
     // 3 payments x 70 000 gas x (6 x base fee + tip), rounded up to two
     // significant digits; on Base plus 3 x 2 x the L1 fee and the operator fee.
     let cases = [
-        // 210 000 x (6 x 492 561 716 + 1 350) = 620 628 045 660 000.
+        // 210 000 x (6 x 492 557 620 + 1 350) = 620 622 884 700 000.
         (
             "ethereum",
             1,
@@ -114,7 +114,7 @@ fn gas_budget_follows_the_formula_on_answers_recorded_from_three_chains() {
             "0.00063",
             "630000000000000",
         ),
-        // 210 000 x (6 x 20 104 000 + 0) = 25 331 040 000 000.
+        // 210 000 x (6 x 20 103 872 + 0) = 25 330 878 720 000.
         (
             "arbitrum",
             42161,
