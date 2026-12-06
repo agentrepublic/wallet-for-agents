@@ -79,7 +79,6 @@ pub const CHAINS: &[Chain] = &[
         rpc: &[
             "https://ethereum-rpc.publicnode.com",
             "https://ethereum.public.blockpi.network/v1/rpc/public",
-            "https://eth-mainnet.public.blastapi.io",
         ],
     },
     Chain {
