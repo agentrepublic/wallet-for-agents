@@ -800,6 +800,43 @@ fn redirects_are_not_followed_and_proxy_variables_are_used() {
 }
 
 #[test]
+fn socks_proxies_from_the_environment_are_used_not_bypassed() {
+    let scratch = Scratch::new("socks");
+    let (home, _) = new_wallet(&scratch);
+    let endpoint = empty_chain(1);
+    // Nothing listens at the proxy address, so a call through the proxy fails.
+    let closed = closed_url();
+    let proxy = closed.trim_start_matches("http://").trim_end_matches('/');
+    for scheme in ["socks5", "socks4", "socks"] {
+        for variable in ["ALL_PROXY", "HTTPS_PROXY", "HTTP_PROXY"] {
+            let mut process = command(["balance", "--chain", "1", "--rpc", &endpoint.url()]);
+            process
+                .arg("--home")
+                .arg(&home)
+                .env(variable, format!("{scheme}://{proxy}"))
+                .env_remove("NO_PROXY")
+                .env_remove("no_proxy");
+            let call = run_command(&mut process);
+            assert_eq!(
+                call.error()["code"],
+                "RPC_UNAVAILABLE",
+                "{variable}={scheme}://{proxy}"
+            );
+        }
+    }
+    // No request went around the proxy straight to the endpoint.
+    assert!(endpoint.requests().is_empty(), "{:?}", endpoint.methods());
+
+    // Control: without a proxy variable the same call reaches the endpoint.
+    let call = run_in(
+        &home,
+        &["balance", "--chain", "1", "--rpc", &endpoint.url()],
+    );
+    assert!(call.is_ok(), "{}", call.envelope);
+    assert!(!endpoint.requests().is_empty());
+}
+
+#[test]
 fn values_of_chains_tokens_amounts_and_flags_are_checked() {
     let scratch = Scratch::new("values");
     let (home, _) = new_wallet(&scratch);

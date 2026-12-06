@@ -16,7 +16,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 # ureq 3.6 moves its rustls feature to aws-lc-rs, a C library; stay on 3.5,
 # which uses ring.
-ureq = { version = "~3.5.2", default-features = false, features = ["rustls"] }
+ureq = { version = "~3.5.2", default-features = false, features = ["rustls", "socks-proxy"] }
 
 [lints.rust]
 unsafe_code = "forbid"
