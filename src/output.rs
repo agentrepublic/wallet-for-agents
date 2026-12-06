@@ -44,19 +44,28 @@ code_list! {
     pub enum ErrorCode {
         Usage,
         Internal,
+        IoError,
+        NoWallet,
+        InvalidKey,
     }
 }
 
 code_list! {
     /// The code of a warning attached to a response.
-    pub enum WarningCode {}
+    pub enum WarningCode {
+        InsecurePermissions,
+    }
 }
 
 impl ErrorCode {
     /// Whether the same command, unchanged, can succeed later.
     pub const fn retryable(self) -> bool {
         match self {
-            ErrorCode::Usage | ErrorCode::Internal => false,
+            ErrorCode::Usage
+            | ErrorCode::Internal
+            | ErrorCode::IoError
+            | ErrorCode::NoWallet
+            | ErrorCode::InvalidKey => false,
         }
     }
 }
