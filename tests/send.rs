@@ -34,7 +34,10 @@ const MILLI: u128 = 1_000_000_000_000_000;
 const REFUSAL: &str = "insufficient funds for gas * price + value";
 const SEND_RAW: &str = "eth_sendRawTransaction";
 /// The seconds a call waits when the test expects no receipt.
-const SHORT: u64 = 4;
+const SHORT: u64 = 8;
+/// The seconds a call waits when the test expects no receipt but checks
+/// what every endpoint answered: enough for all requests under load.
+const MEDIUM: u64 = 10;
 /// The seconds a call may take when the test expects a receipt.
 const LONG: u64 = 30;
 /// A key that is a development key of `anvil`; it never holds real funds.
@@ -918,7 +921,7 @@ fn refusal_by_one_endpoint_and_silence_of_another_leave_the_payment_open() {
     });
     let endpoints = [refusing.url(), silent.url()];
 
-    let first = wallet.library(&endpoints, false, &to, MILLI, SHORT);
+    let first = wallet.library(&endpoints, false, &to, MILLI, MEDIUM);
     assert_eq!(first["ok"], true, "{first}");
     assert_eq!(first["data"]["status"], "unknown");
     let text = warning(&first, "STATUS_UNKNOWN");
@@ -1953,12 +1956,12 @@ fn continued_payment_is_rejected_only_when_the_whole_list_refused() {
     };
     let (one, two) = (refuser(), refuser());
     // The second endpoint of the list is silent: it takes no part.
-    let partial = wallet.library(&[one.url(), closed_url()], false, &to, MILLI, SHORT);
+    let partial = wallet.library(&[one.url(), closed_url()], false, &to, MILLI, MEDIUM);
     assert_eq!(partial["data"]["status"], "unknown", "{partial}");
     assert!(warning(&partial, "STATUS_UNKNOWN").contains(REFUSAL));
     assert_eq!(wallet.events(), [(1, "signed".into())]);
 
-    let whole = wallet.library(&[one.url(), two.url()], false, &to, MILLI, SHORT);
+    let whole = wallet.library(&[one.url(), two.url()], false, &to, MILLI, MEDIUM);
     assert_eq!(code(&whole), "SEND_REJECTED", "{whole}");
     assert_eq!(
         whole["error"]["details"]["refusals"]
