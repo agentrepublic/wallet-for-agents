@@ -485,10 +485,10 @@ fn existing_directory_keeps_its_mode_and_exposed_key_is_reported() {
 #[test]
 fn permission_warnings_give_a_shell_command_that_works_for_any_path() {
     let scratch = Scratch::new("quoted");
-    // A neighbour that an unquoted path with a space would also name.
-    let neighbour = scratch.home("my");
-    fs::create_dir_all(&neighbour).unwrap();
-    set_mode(&neighbour, 0o755);
+    // A neighbor that an unquoted path with a space would also name.
+    let neighbor = scratch.home("my");
+    fs::create_dir_all(&neighbor).unwrap();
+    set_mode(&neighbor, 0o755);
 
     for name in ["my wallet", "it's my wallet"] {
         let home = scratch.home(name);
@@ -533,7 +533,7 @@ fn permission_warnings_give_a_shell_command_that_works_for_any_path() {
         assert_eq!(mode(&home.join("key")), 0o600, "{name}");
         assert!(warning_codes(&call("address", &home, None)).is_empty());
     }
-    assert_eq!(mode(&neighbour), 0o755);
+    assert_eq!(mode(&neighbor), 0o755);
 }
 
 #[test]
