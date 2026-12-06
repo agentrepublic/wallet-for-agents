@@ -97,6 +97,63 @@ fn a_revert_is_an_answer_and_does_not_move_on() {
         })
     );
     assert!(second.requests().is_empty(), "{:?}", second.methods());
+
+    // A gas estimate that lacks funds is an answer as well.
+    let first = Stub::chain(1, |_| {
+        Reply::Error(
+            -32000,
+            "insufficient funds for gas * price + value".to_owned(),
+        )
+    });
+    let second = healthy();
+    let mut client = Client::new(1, &[first.url(), second.url()], soon());
+    let answer = client.call("eth_estimateGas", json!([]), |value| Some(value.clone()));
+    assert!(
+        matches!(answer, Err(RpcError::Substantive { .. })),
+        "{answer:?}"
+    );
+    assert!(second.requests().is_empty(), "{:?}", second.methods());
+}
+
+#[test]
+fn a_revert_outside_a_contract_call_moves_on_to_the_next_endpoint() {
+    let address = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
+    // Codes and words of a revert or missing funds, in answer to requests
+    // that are not a contract call or a gas estimate.
+    let refusals = [
+        (3, "execution reverted"),
+        (-32000, "insufficient funds for gas * price + value"),
+        (-32005, "insufficient funds in your plan"),
+        (-32005, "request reverted: over the limit of your plan"),
+    ];
+    for (code, message) in refusals {
+        let first = Stub::chain(1, move |_| Reply::Error(code, message.to_owned()));
+        let second = Stub::chain(1, |request| match request.method.as_str() {
+            "eth_getBalance" => Reply::Result(json!("0x5")),
+            _ => Reply::Error(-32601, "method not found".to_owned()),
+        });
+        let mut client = Client::new(1, &[first.url(), second.url()], soon());
+        let balance = client.call("eth_getBalance", json!([address, "latest"]), |value| {
+            Some(value.clone())
+        });
+        assert_eq!(balance, Ok(json!("0x5")), "{code} {message}");
+        assert_eq!(
+            second.methods(),
+            ["eth_chainId", "eth_getBalance"],
+            "{code} {message}"
+        );
+
+        // The same answer to the chain id check moves on as well.
+        let first = Stub::start(move |_| Reply::Error(code, message.to_owned()));
+        let second = healthy();
+        let mut client = Client::new(1, &[first.url(), second.url()], soon());
+        assert_eq!(
+            block_number(&mut client),
+            Ok(json!("0x7")),
+            "{code} {message}"
+        );
+        assert_eq!(first.methods(), ["eth_chainId"], "{code} {message}");
+    }
 }
 
 #[test]

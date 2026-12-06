@@ -3,8 +3,9 @@
 //!
 //! An endpoint is left for the next one on a network error, a timeout, any
 //! HTTP status other than 200, a body that is not a JSON-RPC answer, and any
-//! JSON-RPC error except a substantive one: a revert or missing funds,
-//! which is an answer about the request itself.
+//! JSON-RPC error except a substantive one: a revert or missing funds in
+//! answer to a contract call or a gas estimate, which is an answer about the
+//! request itself.
 
 use std::time::{Duration, Instant};
 
@@ -33,7 +34,8 @@ pub enum RpcError {
     Unavailable { tried: Vec<Tried> },
     /// An endpoint reported another chain id. Nothing more is asked.
     WrongChain { host: String, reported: u64 },
-    /// The node answered that the call reverts or lacks funds.
+    /// The node answered that the contract call or the gas estimate
+    /// reverts or lacks funds.
     Substantive { message: String },
 }
 
@@ -233,7 +235,7 @@ impl Client {
                     Some(id) => return Attempt::WrongChain(id),
                     None => return Attempt::Unusable("the chain id is not a number".to_owned()),
                 },
-                Ok(Err(error)) => return error_attempt(&error),
+                Ok(Err(error)) => return error_attempt("eth_chainId", &error),
                 Err(reason) => return Attempt::Unusable(reason),
             }
         }
@@ -242,7 +244,7 @@ impl Client {
                 Some(value) => Attempt::Answer(value),
                 None => Attempt::Unusable(format!("the answer to {method} is not usable")),
             },
-            Ok(Err(error)) => error_attempt(&error),
+            Ok(Err(error)) => error_attempt(method, &error),
             Err(reason) => Attempt::Unusable(reason),
         }
     }
@@ -290,8 +292,13 @@ impl Client {
     }
 }
 
-/// The attempt that a JSON-RPC `error` object stands for.
-fn error_attempt<T>(error: &Value) -> Attempt<T> {
+/// Methods whose JSON-RPC error can be an answer about the request itself.
+const SUBSTANTIVE_METHODS: [&str; 2] = ["eth_call", "eth_estimateGas"];
+
+/// The attempt that a JSON-RPC `error` object in answer to `method` stands
+/// for. Only a contract call or a gas estimate can be refused for a revert
+/// or missing funds; any other error moves on to the next endpoint.
+fn error_attempt<T>(method: &str, error: &Value) -> Attempt<T> {
     let code = error.get("code").and_then(Value::as_i64);
     let message = error
         .get("message")
@@ -300,7 +307,9 @@ fn error_attempt<T>(error: &Value) -> Attempt<T> {
     let lower = message.to_ascii_lowercase();
     // Code 3 is the execution error of a reverted call (EIP-1474 and the
     // execution API); nodes that use another code still say "revert".
-    if code == Some(3) || lower.contains("revert") || lower.contains("insufficient funds") {
+    let refusal =
+        code == Some(3) || lower.contains("revert") || lower.contains("insufficient funds");
+    if refusal && SUBSTANTIVE_METHODS.contains(&method) {
         return Attempt::Substantive(output::node_message(message));
     }
     let code = code.map_or_else(|| "without a code".to_owned(), |code| code.to_string());
@@ -374,29 +383,47 @@ mod tests {
 
     #[test]
     fn json_rpc_errors_are_substantive_only_for_reverts_and_missing_funds() {
+        let reverted = json!({"code": 3, "message": "execution reverted"});
         let cases = [
-            (json!({"code": 3, "message": "execution reverted"}), true),
+            ("eth_call", reverted.clone(), true),
+            ("eth_estimateGas", reverted.clone(), true),
             (
+                "eth_call",
                 json!({"code": -32000, "message": "execution reverted"}),
                 true,
             ),
             (
+                "eth_estimateGas",
                 json!({"code": -32000, "message": "insufficient funds for gas * price + value"}),
                 true,
             ),
             (
+                "eth_call",
                 json!({"code": -32601, "message": "the method does not exist"}),
                 false,
             ),
-            (json!({"code": -32005, "message": "rate limit"}), false),
-            (json!({"message": "no code"}), false),
+            (
+                "eth_call",
+                json!({"code": -32005, "message": "rate limit"}),
+                false,
+            ),
+            ("eth_call", json!({"message": "no code"}), false),
+            // Other methods are never refused for a revert or missing funds.
+            ("eth_chainId", reverted.clone(), false),
+            ("eth_getBalance", reverted.clone(), false),
+            ("eth_getTransactionReceipt", reverted, false),
+            (
+                "eth_blockNumber",
+                json!({"code": -32005, "message": "insufficient funds in your plan"}),
+                false,
+            ),
         ];
-        for (error, substantive) in cases {
-            let attempt: Attempt<()> = error_attempt(&error);
+        for (method, error, substantive) in cases {
+            let attempt: Attempt<()> = error_attempt(method, &error);
             assert_eq!(
                 matches!(attempt, Attempt::Substantive(_)),
                 substantive,
-                "{error}"
+                "{method}: {error}"
             );
         }
     }
