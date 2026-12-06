@@ -251,10 +251,30 @@ pub fn parse(text: &str) -> ChainArg {
 
 /// A chain and the RPC endpoints to ask, in order: the endpoints of the
 /// table, or the one that `--rpc` gives.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Network {
     pub chain: Chain,
     pub endpoints: Vec<String>,
+}
+
+/// Shows only the scheme and host of each endpoint: the path, the query and
+/// the user part of a URL from `--rpc` often carry an access key.
+impl std::fmt::Debug for Network {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let endpoints: Vec<String> = self
+            .endpoints
+            .iter()
+            .map(|url| {
+                crate::output::rpc_endpoint_for_display(url)
+                    .unwrap_or_else(|| "an invalid endpoint".to_owned())
+            })
+            .collect();
+        formatter
+            .debug_struct("Network")
+            .field("chain", &self.chain)
+            .field("endpoints", &endpoints)
+            .finish()
+    }
 }
 
 impl Network {
@@ -312,6 +332,27 @@ mod tests {
         }
         let oracle = Address::parse_checksummed(GAS_PRICE_ORACLE, None).unwrap();
         assert_eq!(oracle.to_checksum(None), GAS_PRICE_ORACLE);
+    }
+
+    #[test]
+    fn the_debug_form_of_a_network_shows_only_scheme_and_host() {
+        let key = "k3y0nly4test";
+        let network = Network {
+            chain: *by_name("base").unwrap(),
+            endpoints: vec![
+                format!("https://user:{key}@rpc.example.org/v2/{key}?apikey={key}"),
+                format!("not a url {key}"),
+            ],
+        };
+        // Control: the endpoints carry the key.
+        assert!(network.endpoints.iter().all(|url| url.contains(key)));
+        let shown = format!("{network:?}");
+        assert!(!shown.contains(key), "{shown}");
+        assert!(
+            shown.contains(r#"endpoints: ["https://rpc.example.org", "an invalid endpoint"]"#),
+            "{shown}"
+        );
+        assert!(shown.contains("id: 8453"), "{shown}");
     }
 
     #[test]
