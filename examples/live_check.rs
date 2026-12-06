@@ -1,7 +1,10 @@
 //! Checks the chain table against the live chains, read-only: every RPC
 //! endpoint must report the chain id of its row, and every known token must
-//! answer `symbol()` and `decimals()` as the table says. A check without a
-//! usable answer is retried after 10, 30 and 60 seconds.
+//! answer `symbol()` and `decimals()` as the table says. On each main chain
+//! a dry run of `send` from a new, empty wallet must end with
+//! `INSUFFICIENT_FUNDS` and a fee reserve above zero; a dry run signs and
+//! sends nothing, and the key of that wallet is never printed. A check
+//! without a usable answer is retried after 10, 30 and 60 seconds.
 //!
 //! Exit codes:
 //!
@@ -14,15 +17,24 @@
 //!
 //! Run with: cargo run --locked --example live_check
 
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use alloy_primitives::Address;
+use alloy_primitives::{Address, U256};
 use serde_json::json;
-use wallet_for_agents::chains::{CHAINS, Chain, Network, Token};
+use wallet_for_agents::chains::{self, CHAINS, Chain, MAIN_CHAINS, Network, Token};
 use wallet_for_agents::erc20::{self, TokenError};
+use wallet_for_agents::output::ErrorCode;
 use wallet_for_agents::rpc::{self, Client, RpcError};
+use wallet_for_agents::{keys, send};
+
+/// The recipient of the dry runs.
+const RECIPIENT: &str = "0x000000000000000000000000000000000000dEaD";
+
+/// The amount of the dry runs: 0.001 of the coin, in wei.
+const DRY_RUN_UNITS: u64 = 1_000_000_000_000_000;
 
 /// The pauses before the second, third and fourth attempt of a check that
 /// got no usable answer. A rate limit of a public endpoint can last longer
@@ -71,6 +83,28 @@ fn main() -> ExitCode {
                 outcome,
             );
         }
+    }
+    match Wallet::create() {
+        Ok(wallet) => {
+            for name in MAIN_CHAINS {
+                let Some(chain) = chains::by_name(name) else {
+                    totals.report(
+                        &format!("{name}: in the table"),
+                        Outcome::Mismatch("the main chain is missing".to_owned()),
+                    );
+                    continue;
+                };
+                let outcome = retried(|| empty_wallet_dry_run(chain, &wallet.home));
+                totals.report(
+                    &format!("{name} send --dry-run from an empty wallet: INSUFFICIENT_FUNDS"),
+                    outcome,
+                );
+            }
+        }
+        Err(reason) => totals.report(
+            "send --dry-run: a new wallet",
+            Outcome::Mismatch(format!("no wallet was created: {reason}")),
+        ),
     }
     let Totals {
         mismatches,
@@ -168,6 +202,61 @@ fn token_answers(chain: &Chain, token: &Token) -> Outcome {
         Outcome::Mismatch(format!(
             "the contract answers symbol {symbol:?} and {decimals} decimals"
         ))
+    }
+}
+
+/// A new wallet in a temporary directory, removed when dropped. Only its
+/// address is ever shown.
+struct Wallet {
+    home: PathBuf,
+}
+
+impl Wallet {
+    fn create() -> Result<Wallet, String> {
+        let home = std::env::temp_dir().join(format!(
+            "wallet-for-agents-live-check-{}",
+            std::process::id()
+        ));
+        keys::init(&home, None).map_err(|_| "init failed".to_owned())?;
+        Ok(Wallet { home })
+    }
+}
+
+impl Drop for Wallet {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.home);
+    }
+}
+
+fn empty_wallet_dry_run(chain: &Chain, home: &Path) -> Outcome {
+    let request = send::Request {
+        network: Network::from_table(chain),
+        table_endpoints: true,
+        home: home.to_path_buf(),
+        env_key: None,
+        to: RECIPIENT.parse().expect("the recipient parses"),
+        units: U256::from(DRY_RUN_UNITS),
+        dry_run: true,
+        confirm_duplicate: None,
+        deadline: Instant::now() + Duration::from_secs(60),
+    };
+    let response = send::send(&request);
+    match response.result {
+        Err(failure) if failure.code == ErrorCode::InsufficientFunds => {
+            match failure.details["fee_reserve"]["units"].as_str() {
+                Some(units) if units != "0" => Outcome::Matches,
+                other => Outcome::Mismatch(format!("the fee reserve is {other:?}")),
+            }
+        }
+        Err(failure) if failure.code == ErrorCode::RpcUnavailable => {
+            Outcome::Unreachable(failure.message)
+        }
+        Err(failure) => Outcome::Mismatch(format!(
+            "{}: {}",
+            serde_json::to_value(failure.code).unwrap_or_default(),
+            failure.message
+        )),
+        Ok(data) => Outcome::Mismatch(format!("the dry run succeeded: {data}")),
     }
 }
 
