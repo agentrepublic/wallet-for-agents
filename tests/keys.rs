@@ -536,6 +536,59 @@ fn address_without_a_chain_makes_no_network_request() {
 }
 
 #[test]
+fn wallet_key_given_as_a_transaction_hash_is_refused_and_not_sent() {
+    let scratch = Scratch::new("key-as-hash");
+    let node = Stub::chain(1, |_| Reply::Result(Value::Null));
+    let tx = |home: &Path, key: Option<&str>, hash: &str| {
+        let mut process = wallet("tx", home, key);
+        process.args([hash, "--chain", "1", "--rpc", &node.url()]);
+        for name in PROXY_VARIABLES {
+            process.env_remove(name);
+        }
+        run_command(&mut process)
+    };
+
+    // The key in the variable, with and without 0x; no data directory.
+    let (env_key, _) = KNOWN_PAIRS[1];
+    let no_home = scratch.home("none");
+    // The key in a key file: as init writes it, with 0x, and without 0x.
+    let created = scratch.home("created");
+    call("init", &created, None);
+    let created_text = fs::read_to_string(created.join("key")).unwrap();
+    let created_key = created_text.trim().trim_start_matches("0x").to_owned();
+    let (bare_key, _) = KNOWN_PAIRS[0];
+    let bare = scratch.home("bare");
+    fs::create_dir_all(&bare).unwrap();
+    set_mode(&bare, 0o700);
+    fs::write(bare.join("key"), format!("{bare_key}\n")).unwrap();
+    set_mode(&bare.join("key"), 0o600);
+    // Control: the file of init holds the key with 0x.
+    assert!(created_text.starts_with("0x") && created_key.len() == 64);
+
+    let env_with_0x = format!("0x{env_key}");
+    let cases: [(&Path, Option<&str>, &str); 4] = [
+        (&no_home, Some(env_key), env_key),
+        (&no_home, Some(&env_with_0x), env_key),
+        (&created, None, &created_key),
+        (&bare, None, bare_key),
+    ];
+    for (home, variable, key) in cases {
+        for hash in [format!("0x{key}"), format!("0x{}", key.to_uppercase())] {
+            let call = tx(home, variable, &hash);
+            assert_eq!(call.error()["code"], "USAGE", "{hash}");
+            check_not_printed(&call, home, key, &format!("tx {hash}"));
+        }
+    }
+    assert!(node.requests().is_empty(), "{:?}", node.methods());
+
+    // Control: another hash of the same form is sent and printed.
+    let other = format!("0x{}", "ab".repeat(32));
+    let call = tx(&created, Some(env_key), &other);
+    assert_eq!(call.data()["hash"], other.as_str());
+    assert!(!node.requests().is_empty());
+}
+
+#[test]
 fn missing_wallet_and_unusable_paths_are_reported_with_their_codes() {
     let scratch = Scratch::new("errors");
 

@@ -1060,6 +1060,17 @@ fn tx(matches: &ArgMatches) -> Response {
             format!("run: {NAME} tx --help"),
         ));
     }
+    // A wallet key has the form of a hash. Passed by mistake, it must reach
+    // neither a node nor the output. Without a data directory, only the
+    // variable is compared.
+    let home = home(matches).ok();
+    if keys::is_wallet_key(hash, home.as_deref(), std::env::var_os(keys::KEY_ENV)) {
+        return Response::failure(Failure::new(
+            ErrorCode::Usage,
+            "the value is the wallet key, not a transaction hash; nothing was sent",
+            format!("pass the hash of a transaction; run: {NAME} tx --help"),
+        ));
+    }
     let hash = format!("0x{}", digits.to_ascii_lowercase());
     transaction(&network, &hash, matches.get_flag("wait"), deadline(matches))
 }
