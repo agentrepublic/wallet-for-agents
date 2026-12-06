@@ -16,6 +16,7 @@ defaults:
 env:
   RUST_VERSION: "1.100.1"
   CARGO_DENY_VERSION: "0.22.3"
+  FOUNDRY_VERSION: "v1.10.1"
 
 jobs:
   fmt:
@@ -70,4 +71,33 @@ jobs:
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal
           rustup default "$RUST_VERSION"
+      # The tests run a local node, anvil from Foundry; they fail without it.
+      # Only anvil is taken from the release archive, after its SHA-256 is
+      # checked against the sum published with the release.
+      - name: Install anvil
+        run: |
+          case "$RUNNER_OS-$RUNNER_ARCH" in
+            Linux-X64)
+              platform=linux_amd64
+              sum=577ba5548f74748c7e75bd324a98084b8812b1a34001b5c9527c832975ad06bc
+              ;;
+            macOS-ARM64)
+              platform=darwin_arm64
+              sum=c9b7a341c64bc707d61b020f22370060640a904c6e84324881b3f9fb434b9f88
+              ;;
+            *)
+              echo "no anvil archive for $RUNNER_OS-$RUNNER_ARCH" >&2
+              exit 1
+              ;;
+          esac
+          archive="foundry_${FOUNDRY_VERSION}_${platform}.tar.gz"
+          dir="$RUNNER_TEMP/anvil"
+          mkdir -p "$dir"
+          curl -sSfL -o "$dir/$archive" \
+            "https://github.com/foundry-rs/foundry/releases/download/$FOUNDRY_VERSION/$archive"
+          echo "$sum  $dir/$archive" | shasum -a 256 -c -
+          tar -xzf "$dir/$archive" -C "$dir" anvil
+          rm "$dir/$archive"
+          echo "$dir" >> "$GITHUB_PATH"
+      - run: anvil --version
       - run: cargo test --locked

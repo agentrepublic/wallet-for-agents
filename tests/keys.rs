@@ -4,11 +4,11 @@ mod common;
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
-use common::{BINARY, Call, check_output, run_command};
+use common::stub::{Reply, Stub, closed_url};
+use common::{BINARY, Call, PROXY_VARIABLES, Scratch, check_output, run_command};
 use serde_json::Value;
 
 const KEY_ENV: &str = "WALLET_FOR_AGENTS_KEY";
@@ -29,32 +29,6 @@ const KNOWN_PAIRS: [(&str, &str); 2] = [
 
 /// The order of the secp256k1 curve; this number and above are not keys.
 const CURVE_ORDER: &str = "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141";
-
-/// A temporary folder for one test, removed when the test ends.
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new(name: &str) -> Scratch {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let number = NEXT.fetch_add(1, Ordering::SeqCst);
-        let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("keys-{name}-{}-{number}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("the scratch folder is created");
-        Scratch(path)
-    }
-
-    /// A data directory inside the scratch folder; it does not exist yet.
-    fn home(&self, name: &str) -> PathBuf {
-        self.0.join(name)
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 /// A command of the binary with `--home` and without the key variable,
 /// unless `key` gives its value.
@@ -537,24 +511,126 @@ fn permission_warnings_give_a_shell_command_that_works_for_any_path() {
 }
 
 #[test]
-fn address_works_when_the_network_is_unreachable() {
+fn address_without_a_chain_makes_no_network_request() {
     let scratch = Scratch::new("offline");
     let home = scratch.home("wallet");
     let created = call("init", &home, None);
-    let mut process = wallet("address", &home, None);
-    // Every proxy points to a closed local port.
-    for name in [
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "http_proxy",
-        "https_proxy",
-        "all_proxy",
+    // Every proxy variable points to a stub that records what reaches it.
+    let proxy = Stub::start(|_| Reply::Error(-32601, "method not found".to_owned()));
+    let through_proxy = |args: &[&str]| {
+        let mut process = wallet("address", &home, None);
+        process.args(args);
+        for name in PROXY_VARIABLES {
+            process.env(name, proxy.url());
+        }
+        run_command(&mut process)
+    };
+    let shown = through_proxy(&[]);
+    assert_eq!(shown.data()["address"], created.data()["address"]);
+    assert!(proxy.requests().is_empty(), "{:?}", proxy.requests());
+
+    // Control: a call that does use the network reaches the same proxy.
+    let on_chain = through_proxy(&["--chain", "ethereum", "--rpc", "http://rpc.invalid/"]);
+    assert_eq!(on_chain.data()["address"], created.data()["address"]);
+    assert!(!proxy.requests().is_empty());
+}
+
+#[test]
+fn key_in_chain_token_or_hash_arguments_is_not_printed() {
+    let scratch = Scratch::new("key-arguments");
+    let home = scratch.home("wallet");
+    call("init", &home, None);
+    // The key is the wallet key of the variable, so that a hash of its form
+    // is refused as well. Nothing listens at the endpoint.
+    let (key, _) = KNOWN_PAIRS[1];
+    let nowhere = closed_url();
+    let hash = format!("0x{}", "ab".repeat(32));
+    // (value, the error code of --token with it)
+    for (value, token_code) in [
+        (key.to_owned(), "UNKNOWN_TOKEN"),
+        (format!("0x{key}"), "INVALID_ADDRESS"),
     ] {
-        process.env(name, "http://127.0.0.1:9");
+        let cases: [(Vec<&str>, &str); 5] = [
+            (vec!["balance", "--chain", &value], "UNKNOWN_CHAIN"),
+            (vec!["address", "--chain", &value], "UNKNOWN_CHAIN"),
+            (vec!["tx", &hash, "--chain", &value], "UNKNOWN_CHAIN"),
+            (
+                vec![
+                    "balance", "--chain", "1", "--token", &value, "--rpc", &nowhere,
+                ],
+                token_code,
+            ),
+            (
+                vec!["tx", &value, "--chain", "1", "--rpc", &nowhere],
+                "USAGE",
+            ),
+        ];
+        for (args, code) in cases {
+            // Control: the arguments carry the key.
+            assert!(contains_key(&args.join(" "), key));
+            let mut process = wallet(args[0], &home, Some(key));
+            process.args(&args[1..]);
+            for name in PROXY_VARIABLES {
+                process.env_remove(name);
+            }
+            let call = run_command(&mut process);
+            assert_eq!(call.error()["code"], code, "{args:?}");
+            check_not_printed(&call, &home, key, &format!("{args:?}"));
+        }
     }
-    let call = run_command(&mut process);
-    assert_eq!(call.data()["address"], created.data()["address"]);
+}
+
+#[test]
+fn wallet_key_given_as_a_transaction_hash_is_refused_and_not_sent() {
+    let scratch = Scratch::new("key-as-hash");
+    let node = Stub::chain(1, |_| Reply::Result(Value::Null));
+    let tx = |home: &Path, key: Option<&str>, hash: &str| {
+        let mut process = wallet("tx", home, key);
+        process.args([hash, "--chain", "1", "--rpc", &node.url()]);
+        for name in PROXY_VARIABLES {
+            process.env_remove(name);
+        }
+        run_command(&mut process)
+    };
+
+    // The key in the variable, with and without 0x; no data directory.
+    let (env_key, _) = KNOWN_PAIRS[1];
+    let no_home = scratch.home("none");
+    // The key in a key file: as init writes it, with 0x, and without 0x.
+    let created = scratch.home("created");
+    call("init", &created, None);
+    let created_text = fs::read_to_string(created.join("key")).unwrap();
+    let created_key = created_text.trim().trim_start_matches("0x").to_owned();
+    let (bare_key, _) = KNOWN_PAIRS[0];
+    let bare = scratch.home("bare");
+    fs::create_dir_all(&bare).unwrap();
+    set_mode(&bare, 0o700);
+    fs::write(bare.join("key"), format!("{bare_key}\n")).unwrap();
+    set_mode(&bare.join("key"), 0o600);
+    // Control: the file of init holds the key with 0x.
+    assert!(created_text.starts_with("0x") && created_key.len() == 64);
+
+    let env_with_0x = format!("0x{env_key}");
+    let cases: [(&Path, Option<&str>, &str); 4] = [
+        (&no_home, Some(env_key), env_key),
+        (&no_home, Some(&env_with_0x), env_key),
+        (&created, None, &created_key),
+        (&bare, None, bare_key),
+    ];
+    for (home, variable, key) in cases {
+        for hash in [format!("0x{key}"), format!("0x{}", key.to_uppercase())] {
+            let call = tx(home, variable, &hash);
+            assert_eq!(call.error()["code"], "USAGE", "{hash}");
+            check_not_printed(&call, home, key, &format!("tx {hash}"));
+        }
+    }
+    assert!(node.requests().is_empty(), "{:?}", node.methods());
+
+    // Control: another hash of the same form is sent and printed.
+    let other = format!("0x{}", "ab".repeat(32));
+    let call = tx(&created, Some(env_key), &other);
+    assert_eq!(call.data()["hash"], other.as_str());
+    assert!(!node.requests().is_empty());
 }
 
 #[test]

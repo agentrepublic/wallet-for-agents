@@ -1,0 +1,250 @@
+//! Transactions: the gas budget that `address --chain` suggests, and the
+//! status of a transaction by its hash.
+
+use alloy_primitives::{Address, U256};
+use serde_json::{Value, json};
+
+use crate::chains::{Chain, FeeModel, GAS_PRICE_ORACLE};
+use crate::erc20;
+use crate::rpc::{self, Client, RpcError};
+
+/// The gas of one payment that the budget assumes.
+pub const BUDGET_GAS_PER_PAYMENT: u64 = 70_000;
+
+/// The payments the budget covers: the payment, the return of a token and
+/// the return of the native coin.
+pub const BUDGET_PAYMENTS: u64 = 3;
+
+/// How many times the current base fee the budget allows for.
+pub const BUDGET_BASE_FEE_FACTOR: u64 = 6;
+
+/// How many times the current L1 fee the budget allows for, per payment.
+pub const BUDGET_L1_FEE_FACTOR: u64 = 2;
+
+/// The length in bytes of a transaction that the L1 fee of the budget is
+/// computed for.
+pub const BUDGET_TX_BYTES: u64 = 180;
+
+/// `getL1FeeUpperBound(uint256)` of the `GasPriceOracle`.
+pub const L1_FEE_UPPER_BOUND: [u8; 4] = [0xf1, 0xc7, 0xa5, 0x8b];
+/// `getOperatorFee(uint256)` of the `GasPriceOracle`.
+pub const OPERATOR_FEE: [u8; 4] = [0x27, 0x5a, 0xed, 0xd2];
+
+/// Why the gas budget could not be computed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BudgetError {
+    /// The latest block has no `baseFeePerGas`.
+    UnsupportedChain,
+    /// The oracle did not answer, or the numbers are out of range.
+    Unavailable(String),
+    Rpc(RpcError),
+}
+
+impl From<RpcError> for BudgetError {
+    fn from(error: RpcError) -> Self {
+        BudgetError::Rpc(error)
+    }
+}
+
+/// What the latest block says about fees.
+enum LatestBlock {
+    BaseFee(U256),
+    NoBaseFee,
+}
+
+/// The native coin, in wei, to send for gas:
+/// `3 * 70 000 * (6 * base fee + tip)`, on OP Stack plus
+/// `3 * 2 * getL1FeeUpperBound(180)` and `getOperatorFee(210 000)`,
+/// rounded up to two significant digits.
+pub fn gas_budget(client: &mut Client, chain: &Chain) -> Result<U256, BudgetError> {
+    let block = client.call("eth_getBlockByNumber", json!(["latest", false]), |block| {
+        let block = block.as_object()?;
+        match block.get("baseFeePerGas") {
+            None | Some(Value::Null) => Some(LatestBlock::NoBaseFee),
+            Some(fee) => rpc::parse_quantity_u256(fee).map(LatestBlock::BaseFee),
+        }
+    })?;
+    let base_fee = match block {
+        LatestBlock::BaseFee(fee) => fee,
+        LatestBlock::NoBaseFee => return Err(BudgetError::UnsupportedChain),
+    };
+    let tip = client.call(
+        "eth_maxPriorityFeePerGas",
+        json!([]),
+        rpc::parse_quantity_u256,
+    )?;
+    let gas = U256::from(BUDGET_PAYMENTS * BUDGET_GAS_PER_PAYMENT);
+    let overflow = || BudgetError::Unavailable("the fee is out of range".to_owned());
+    let price = base_fee
+        .checked_mul(U256::from(BUDGET_BASE_FEE_FACTOR))
+        .and_then(|fee| fee.checked_add(tip))
+        .ok_or_else(overflow)?;
+    let mut total = gas.checked_mul(price).ok_or_else(overflow)?;
+    if chain.fee_model == FeeModel::OpStack {
+        let l1 = oracle(client, L1_FEE_UPPER_BOUND, U256::from(BUDGET_TX_BYTES))?;
+        let operator = oracle(client, OPERATOR_FEE, gas)?;
+        let l1 = l1
+            .checked_mul(U256::from(BUDGET_PAYMENTS * BUDGET_L1_FEE_FACTOR))
+            .ok_or_else(overflow)?;
+        total = total
+            .checked_add(l1)
+            .and_then(|sum| sum.checked_add(operator))
+            .ok_or_else(overflow)?;
+    }
+    Ok(round_up_to_two_digits(total))
+}
+
+/// Calls a function of the `GasPriceOracle` with one `uint256` argument.
+fn oracle(client: &mut Client, selector: [u8; 4], argument: U256) -> Result<U256, BudgetError> {
+    let mut data = selector.to_vec();
+    data.extend_from_slice(&argument.to_be_bytes::<32>());
+    let contract = Address::parse_checksummed(GAS_PRICE_ORACLE, None)
+        .expect("a unit test of the chains module checks this address");
+    let answer = erc20::eth_call(
+        client,
+        contract,
+        format!("0x{}", alloy_primitives::hex::encode(data)),
+    )?;
+    answer
+        .as_deref()
+        .and_then(|bytes| bytes.get(..32))
+        .map(U256::from_be_slice)
+        .ok_or_else(|| BudgetError::Unavailable("the gas price oracle did not answer".to_owned()))
+}
+
+/// Rounds up to two significant decimal digits: 123 456 becomes 130 000.
+pub fn round_up_to_two_digits(value: U256) -> U256 {
+    let hundred = U256::from(100);
+    if value < hundred {
+        return value;
+    }
+    let mut unit = U256::from(1);
+    while value / unit >= hundred {
+        unit *= U256::from(10);
+    }
+    let quotient = value / unit;
+    let rounded = if value % unit == U256::ZERO {
+        quotient
+    } else {
+        quotient + U256::from(1)
+    };
+    rounded.saturating_mul(unit)
+}
+
+/// The status of a transaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Status {
+    /// A receipt shows a successful execution.
+    Confirmed { block: u64, confirmations: u64 },
+    /// A receipt shows a reverted execution.
+    Failed { block: u64, confirmations: u64 },
+    /// No endpoint showed a receipt.
+    Unknown,
+}
+
+impl Status {
+    /// The fields of a `tx` response for this status.
+    pub fn fields(&self) -> Value {
+        match self {
+            Status::Confirmed {
+                block,
+                confirmations,
+            } => json!({"status": "confirmed", "confirmations": confirmations, "block": block}),
+            Status::Failed {
+                block,
+                confirmations,
+            } => json!({
+                "status": "failed",
+                "failure": "reverted",
+                "confirmations": confirmations,
+                "block": block,
+            }),
+            Status::Unknown => json!({"status": "unknown", "confirmations": 0, "block": null}),
+        }
+    }
+}
+
+/// The block and the success of a receipt.
+struct Receipt {
+    block: u64,
+    success: bool,
+}
+
+fn parse_receipt(value: &Value) -> Option<Option<Receipt>> {
+    if value.is_null() {
+        return Some(None);
+    }
+    let receipt = value.as_object()?;
+    let block = rpc::parse_quantity_u64(receipt.get("blockNumber")?)?;
+    let success = match receipt.get("status")?.as_str()? {
+        "0x1" => true,
+        "0x0" => false,
+        _ => return None,
+    };
+    Some(Some(Receipt { block, success }))
+}
+
+/// Looks for the receipt of `hash` on every endpoint in order. An answer
+/// `null` from one endpoint is not final: the next one is asked. The
+/// confirmations are counted on the endpoint that showed the receipt.
+pub fn status(client: &mut Client, hash: &str) -> Result<Status, RpcError> {
+    let found = client.search("eth_getTransactionReceipt", json!([hash]), parse_receipt)?;
+    let Some((index, receipt)) = found else {
+        return Ok(Status::Unknown);
+    };
+    let latest = client.call_at(index, "eth_blockNumber", json!([]), rpc::parse_quantity_u64)?;
+    let confirmations = latest
+        .saturating_sub(receipt.block)
+        .saturating_add(1)
+        .max(1);
+    Ok(if receipt.success {
+        Status::Confirmed {
+            block: receipt.block,
+            confirmations,
+        }
+    } else {
+        Status::Failed {
+            block: receipt.block,
+            confirmations,
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_primitives::keccak256;
+
+    #[test]
+    fn oracle_selectors_are_the_hashes_of_the_signatures() {
+        assert_eq!(
+            L1_FEE_UPPER_BOUND,
+            keccak256("getL1FeeUpperBound(uint256)")[..4]
+        );
+        assert_eq!(OPERATOR_FEE, keccak256("getOperatorFee(uint256)")[..4]);
+    }
+
+    #[test]
+    fn rounding_up_keeps_two_significant_digits() {
+        let cases: &[(u128, u128)] = &[
+            (0, 0),
+            (7, 7),
+            (99, 99),
+            (100, 100),
+            (101, 110),
+            (110, 110),
+            (123_456, 130_000),
+            (990, 990),
+            (991, 1_000),
+            (999, 1_000),
+            (1_000_001, 1_100_000),
+        ];
+        for (value, expected) in cases {
+            assert_eq!(
+                round_up_to_two_digits(U256::from(*value)),
+                U256::from(*expected),
+                "{value}"
+            );
+        }
+    }
+}

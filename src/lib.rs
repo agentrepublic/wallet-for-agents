@@ -2,9 +2,13 @@
 //!
 //! The binary prints exactly one JSON envelope per call; see [`output`].
 
+pub mod chains;
 pub mod cli;
+pub mod erc20;
 pub mod keys;
 pub mod output;
+pub mod rpc;
+pub mod tx;
 
 /// Facts about this build, recorded at compile time.
 pub mod build_info {

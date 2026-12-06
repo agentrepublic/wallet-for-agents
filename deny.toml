@@ -1,8 +1,18 @@
 # Configuration of `cargo deny check`, which CI runs on every change.
 
 [licenses]
-# Licenses that a dependency may use.
-allow = ["MIT", "Apache-2.0", "Unicode-3.0", "BSD-3-Clause", "Zlib"]
+# Licenses that a dependency may use. ISC comes with the TLS stack of the
+# HTTP client (ring, rustls-webpki, untrusted); CDLA-Permissive-2.0 with its
+# bundled root certificates (webpki-roots).
+allow = ["MIT", "Apache-2.0", "Unicode-3.0", "BSD-3-Clause", "Zlib", "ISC", "CDLA-Permissive-2.0"]
+
+[bans]
+# The TLS stack is rustls with ring. aws-lc-rs would bring a C library into
+# the build; ureq 3.6 and later switch to it.
+deny = [
+    { crate = "aws-lc-rs", reason = "the TLS stack is rustls with ring; aws-lc-rs brings a C library into the build" },
+    { crate = "aws-lc-sys", reason = "the TLS stack is rustls with ring; aws-lc-rs brings a C library into the build" },
+]
 
 [sources]
 # Dependencies come only from crates.io.

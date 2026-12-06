@@ -341,6 +341,38 @@ fn exposed_file(file: &Path) -> Result<Option<Exposed>, KeyError> {
     )
 }
 
+/// Whether `text` is the wallet key: the key in `env_key` (the value of
+/// [`KEY_ENV`]) or in the key file of `home`, whichever of them exists.
+/// Text is compared, not keys: case, `0x` and white space around are
+/// ignored. A variable or key file that cannot be read is skipped. Used
+/// before a command sends `text` to a node, so that the key passed by
+/// mistake goes nowhere.
+pub fn is_wallet_key(text: &str, home: Option<&Path>, env_key: Option<OsString>) -> bool {
+    let wanted = key_text(text);
+    if wanted.is_empty() {
+        return false;
+    }
+    let from_env = env_key
+        .as_deref()
+        .and_then(|value| value.to_str())
+        .map(key_text);
+    let from_file = home
+        .and_then(|home| fs::read(home.join(KEY_FILE)).ok())
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .map(|text| key_text(&text));
+    [from_env, from_file]
+        .into_iter()
+        .flatten()
+        .any(|key| key == wanted)
+}
+
+/// Key text as [`is_wallet_key`] compares it: trimmed, in lower case and
+/// without `0x`.
+fn key_text(text: &str) -> String {
+    let lower = text.trim().to_ascii_lowercase();
+    lower.strip_prefix("0x").unwrap_or(&lower).to_owned()
+}
+
 /// Replaces every run of 64 or more hexadecimal digits in `text` with
 /// `<hidden>`. Used on text that repeats arguments back, so that a key
 /// passed by mistake as an argument is not printed.
