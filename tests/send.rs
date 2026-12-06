@@ -2068,3 +2068,24 @@ fn nonce_of_a_new_payment_is_the_largest_count_among_the_endpoints() {
     assert_eq!(call["data"]["nonce"], 1);
     assert_eq!(balance(&anvil, &to), MILLI);
 }
+
+#[test]
+fn nonce_of_a_new_payment_follows_the_log_when_every_endpoint_lags() {
+    let anvil = Anvil::start(CHAIN, &[]);
+    let wallet = Wallet::new("lagging-all");
+    anvil.set_balance(&wallet.address, ETHER);
+    let first = wallet.send(&anvil.url, &recipient(91), "0.001", LONG, &[]);
+    assert_eq!(first.data()["status"], "confirmed");
+    assert_eq!(first.data()["nonce"], 0);
+
+    // The only endpoint answers the count of `latest` as it was before the
+    // first payment, although the log holds that payment as confirmed.
+    let lagging = proxy(&anvil.url, |request| {
+        (request.method == "eth_getTransactionCount").then_some(Reply::Result(json!("0x0")))
+    });
+    let to = recipient(92);
+    let second = wallet.send(&lagging.url(), &to, "0.002", LONG, &[]);
+    assert_eq!(second.data()["status"], "confirmed");
+    assert_eq!(second.data()["nonce"], 1);
+    assert_eq!(balance(&anvil, &to), 2 * MILLI);
+}

@@ -778,6 +778,75 @@ fn days_from_civil(year: i64, month: u64, day: u64) -> i64 {
 mod tests {
     use super::*;
 
+    /// A line of record `id` with `nonce`; the hash follows from both.
+    fn line(id: u64, nonce: u64, event: Event) -> Line {
+        Line {
+            time: 1_700_000_000,
+            id,
+            nonce,
+            hash: format!("0x{:064x}", id * 1_000 + nonce),
+            event,
+        }
+    }
+
+    fn signed(id: u64, nonce: u64) -> Line {
+        line(
+            id,
+            nonce,
+            Event::Signed(Transaction {
+                to: Address::repeat_byte(0x11),
+                asset: NATIVE.to_owned(),
+                amount: id.to_string(),
+                units: U256::from(id),
+                gas_limit: 21_000,
+                max_fee: 2,
+                tip: 1,
+                raw: "0x02".to_owned(),
+            }),
+        )
+    }
+
+    /// A log of records `(nonce, last event)`, with ids from 1; `None` is
+    /// a live record.
+    fn log_of(records: &[(u64, Option<Event>)]) -> Log {
+        let mut log = Log::default();
+        for (id, (nonce, event)) in (1..).zip(records) {
+            assert!(log.apply(&signed(id, *nonce)));
+            if let Some(event) = event {
+                assert!(log.apply(&line(id, *nonce, event.clone())));
+            }
+        }
+        log
+    }
+
+    #[test]
+    fn next_nonce_follows_records_in_a_block_or_displaced_but_not_rejected_or_live() {
+        assert_eq!(Log::default().next_nonce(), 0);
+        let taken = [
+            Event::Confirmed { block: 9 },
+            Event::Failed { block: 9 },
+            Event::Displaced,
+        ];
+        for event in taken {
+            // The record that takes the nonce has the largest one.
+            let log = log_of(&[
+                (0, Some(Event::Confirmed { block: 8 })),
+                (4, Some(event.clone())),
+            ]);
+            assert_eq!(log.next_nonce(), 5, "{event:?}");
+        }
+        for event in [Some(Event::Rejected), Some(Event::Accepted), None] {
+            let log = log_of(&[(0, Some(Event::Confirmed { block: 8 })), (4, event.clone())]);
+            assert_eq!(log.next_nonce(), 1, "{event:?}");
+        }
+        // A rejected record whose nonce a later record took.
+        let log = log_of(&[
+            (3, Some(Event::Rejected)),
+            (3, Some(Event::Confirmed { block: 9 })),
+        ]);
+        assert_eq!(log.next_nonce(), 4);
+    }
+
     #[test]
     fn times_are_written_and_read_as_rfc_3339_in_utc() {
         let cases = [
