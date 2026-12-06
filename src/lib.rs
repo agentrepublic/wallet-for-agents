@@ -3,6 +3,7 @@
 //! The binary prints exactly one JSON envelope per call; see [`output`].
 
 pub mod cli;
+pub mod keys;
 pub mod output;
 
 /// Facts about this build, recorded at compile time.

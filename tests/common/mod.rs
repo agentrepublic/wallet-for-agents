@@ -4,8 +4,11 @@
 //! checked for one envelope on stdout, an exit code that agrees with `ok`, and
 //! error and warning codes that `schema` lists.
 
+// Each test file uses its own part of these helpers.
+#![allow(dead_code)]
+
 use std::ffi::OsStr;
-use std::process::Command;
+use std::process::{Command, Output};
 use std::sync::OnceLock;
 
 use serde_json::{Map, Value};
@@ -13,6 +16,7 @@ use serde_json::{Map, Value};
 /// The outcome of one call of the binary.
 pub struct Call {
     pub envelope: Value,
+    pub stdout: String,
     pub stderr: String,
     pub exit_code: Option<i32>,
 }
@@ -35,13 +39,27 @@ impl Call {
     }
 }
 
+/// The path of the built binary.
+pub const BINARY: &str = env!("CARGO_BIN_EXE_wallet-for-agents");
+
 /// Runs the binary with `args` and checks the rules of every call.
 pub fn run<I, S>(args: I) -> Call
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let call = run_unchecked(args);
+    run_command(Command::new(BINARY).args(args))
+}
+
+/// Runs a prepared command of the binary and checks the rules of every call.
+pub fn run_command(command: &mut Command) -> Call {
+    check_output(command.output().expect("the binary starts"))
+}
+
+/// Checks the output of a finished call of the binary against the rules of
+/// every call.
+pub fn check_output(output: Output) -> Call {
+    let call = check_envelope_and_exit_code(output);
     check_codes_are_in_schema(&call.envelope);
     call
 }
@@ -53,10 +71,15 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let output = Command::new(env!("CARGO_BIN_EXE_wallet-for-agents"))
-        .args(args)
-        .output()
-        .expect("the binary starts");
+    check_envelope_and_exit_code(
+        Command::new(BINARY)
+            .args(args)
+            .output()
+            .expect("the binary starts"),
+    )
+}
+
+fn check_envelope_and_exit_code(output: Output) -> Call {
     let stdout = String::from_utf8(output.stdout).expect("stdout is UTF-8");
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
 
@@ -73,6 +96,7 @@ where
 
     let call = Call {
         envelope,
+        stdout,
         stderr,
         exit_code: output.status.code(),
     };

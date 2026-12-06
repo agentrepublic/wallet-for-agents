@@ -148,6 +148,14 @@ fn schema_lists_every_flag_that_help_shows() {
     let root_help = run(["--help"]).data()["help"].as_str().unwrap().to_owned();
     let root_flags = flags_in_help(&root_help);
     assert!(root_flags.contains("--version"), "{root_help}");
+    assert!(root_flags.contains("--home"), "{root_help}");
+    let home = schema["global_flags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|flag| flag["name"] == "--home")
+        .expect("schema lists --home");
+    assert_eq!(home["default"], "$HOME/.wallet-for-agents");
     assert_eq!(flags_in_schema(&schema["global_flags"]), root_flags);
 
     let commands = schema["commands"].as_array().expect("commands is an array");
@@ -155,7 +163,10 @@ fn schema_lists_every_flag_that_help_shows() {
         .iter()
         .map(|command| command["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, BTreeSet::from(["help", "schema", "version"]));
+    assert_eq!(
+        names,
+        BTreeSet::from(["address", "help", "init", "schema", "version"])
+    );
     for command in commands {
         let name = command["name"].as_str().unwrap();
         let help = run([name, "--help"]).data()["help"]
@@ -176,8 +187,11 @@ fn schema_lists_error_codes_with_retryable() {
         json!([
             {"code": "USAGE", "retryable": false},
             {"code": "INTERNAL", "retryable": false},
+            {"code": "IO_ERROR", "retryable": false},
+            {"code": "NO_WALLET", "retryable": false},
+            {"code": "INVALID_KEY", "retryable": false},
         ])
     );
-    assert_eq!(schema["warnings"], json!([]));
+    assert_eq!(schema["warnings"], json!(["INSECURE_PERMISSIONS"]));
     assert_eq!(schema["version"], env!("CARGO_PKG_VERSION"));
 }
