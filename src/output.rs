@@ -273,9 +273,9 @@ pub fn rpc_endpoint_for_display(url: &str) -> Option<String> {
 
 /// Removes an RPC URL from text that a node sent: the whole `url` becomes
 /// its scheme and host, and its user part, path, query and fragment,
-/// wherever else they stand in `text`, become `<hidden>`. A node may repeat the address
-/// it was asked at in an error message, and these parts often carry an
-/// access key.
+/// wherever else they stand in `text`, become `<hidden>`. A node may
+/// repeat the address it was asked at in an error message, and these parts
+/// often carry an access key.
 pub fn hide_rpc_url(text: &str, url: &str) -> String {
     let display = rpc_endpoint_for_display(url).unwrap_or_else(|| "<hidden>".to_owned());
     let mut shown = text.replace(url, &display);

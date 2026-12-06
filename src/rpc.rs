@@ -352,8 +352,8 @@ fn quantity_digits(value: &Value, max: usize) -> Option<&str> {
     valid.then_some(digits)
 }
 
-/// Parses a JSON-RPC quantity (`"0x..."`, without leading zeros required)
-/// that fits in 64 bits.
+/// Parses a JSON-RPC quantity (`"0x..."`; leading zeros are accepted) that
+/// fits in 64 bits.
 pub fn parse_quantity_u64(value: &Value) -> Option<u64> {
     u64::from_str_radix(quantity_digits(value, 16)?, 16).ok()
 }

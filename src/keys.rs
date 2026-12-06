@@ -342,11 +342,11 @@ fn exposed_file(file: &Path) -> Result<Option<Exposed>, KeyError> {
 }
 
 /// Whether `text` is the wallet key: the key in `env_key` (the value of
-/// [`KEY_ENV`]) or in the key file of `home`, each that is there. Text is
-/// compared, not keys: case, `0x` and white space around are ignored. A
-/// variable or key file that cannot be read is skipped. Used before a
-/// command sends `text` to a node, so that the key passed by mistake goes
-/// nowhere.
+/// [`KEY_ENV`]) or in the key file of `home`, whichever of them exists.
+/// Text is compared, not keys: case, `0x` and white space around are
+/// ignored. A variable or key file that cannot be read is skipped. Used
+/// before a command sends `text` to a node, so that the key passed by
+/// mistake goes nowhere.
 pub fn is_wallet_key(text: &str, home: Option<&Path>, env_key: Option<OsString>) -> bool {
     let wanted = key_text(text);
     if wanted.is_empty() {
