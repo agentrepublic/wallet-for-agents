@@ -537,6 +537,8 @@ fn open_payment_blocks_a_payment_with_other_parameters() {
 
     let first = wallet.send(&stub.url(), &to, "0.001", SHORT, &[]);
     let hash = first.data()["hash"].as_str().unwrap().to_owned();
+    let open: [(u64, String); 2] = [(1, "signed".into()), (1, "accepted".into())];
+    assert_eq!(wallet.events(), open);
     for (to, amount) in [(to.as_str(), "0.002"), (other.as_str(), "0.001")] {
         let call = wallet.send(&stub.url(), to, amount, SHORT, &[]);
         let error = call.error();
@@ -550,6 +552,8 @@ fn open_payment_blocks_a_payment_with_other_parameters() {
                 "repeat that send, or wait: wallet-for-agents tx {hash} --chain eip155:{CHAIN} --wait"
             )
         );
+        // The refusal adds nothing to the log.
+        assert_eq!(wallet.events(), open);
     }
     assert_eq!(sends_received(&stub), 1);
     assert_eq!(count(&anvil, &wallet.address, "pending"), 1);
@@ -562,6 +566,17 @@ fn open_payment_blocks_a_payment_with_other_parameters() {
     assert_eq!(call.data()["nonce"], 1);
     assert!(warning_codes(&call.envelope).contains(&"PREVIOUS_SEND_FINISHED".to_owned()));
     assert_eq!(balance(&anvil, &to) + balance(&anvil, &other), 2 * MILLI);
+    assert_eq!(
+        wallet.events(),
+        [
+            (1, "signed".into()),
+            (1, "accepted".into()),
+            (1, "confirmed".into()),
+            (2, "signed".into()),
+            (2, "accepted".into()),
+            (2, "confirmed".into())
+        ]
+    );
 }
 
 #[test]
@@ -571,8 +586,14 @@ fn repeat_of_a_done_payment_is_refused_unless_confirmed_with_its_hash() {
     anvil.set_balance(&wallet.address, ETHER);
     let to = recipient(7);
 
+    // Each payment is one record in the log; a refusal adds nothing.
+    let done = |id: u64| ["signed", "accepted", "confirmed"].map(|event| (id, event.to_owned()));
+    let one = done(1).to_vec();
+    let two = [done(1), done(2)].concat();
+
     let first = wallet.send(&anvil.url, &to, "0.001", LONG, &[]);
     let first_hash = first.data()["hash"].as_str().unwrap().to_owned();
+    assert_eq!(wallet.events(), one);
     // The same amount written another way is the same payment.
     let repeat = wallet.send(&anvil.url, &to, "0.0010", LONG, &[]);
     let error = repeat.error();
@@ -587,10 +608,12 @@ fn repeat_of_a_done_payment_is_refused_unless_confirmed_with_its_hash() {
         )
     );
     assert_eq!(balance(&anvil, &to), MILLI);
+    assert_eq!(wallet.events(), one);
 
     let wrong = format!("duplicate:0x{}", "ab".repeat(32));
     let call = wallet.send(&anvil.url, &to, "0.001", LONG, &["--confirm", &wrong]);
     assert_eq!(call.error()["code"], "DUPLICATE_PAYMENT");
+    assert_eq!(wallet.events(), one);
     let call = wallet.send(
         &anvil.url,
         &to,
@@ -600,6 +623,7 @@ fn repeat_of_a_done_payment_is_refused_unless_confirmed_with_its_hash() {
     );
     assert_eq!(call.error()["code"], "USAGE");
     assert_eq!(balance(&anvil, &to), MILLI);
+    assert_eq!(wallet.events(), one);
 
     let confirm = format!(
         "duplicate:{}",
@@ -608,11 +632,13 @@ fn repeat_of_a_done_payment_is_refused_unless_confirmed_with_its_hash() {
     let second = wallet.send(&anvil.url, &to, "0.001", LONG, &["--confirm", &confirm]);
     let second_hash = second.data()["hash"].as_str().unwrap().to_owned();
     assert_eq!(balance(&anvil, &to), 2 * MILLI);
+    assert_eq!(wallet.events(), two);
     // The same confirmation again pays no third time.
     let again = wallet.send(&anvil.url, &to, "0.001", LONG, &["--confirm", &confirm]);
     assert_eq!(again.error()["code"], "DUPLICATE_PAYMENT");
     assert_eq!(again.error()["details"]["hash"], second_hash.as_str());
     assert_eq!(balance(&anvil, &to), 2 * MILLI);
+    assert_eq!(wallet.events(), two);
 }
 
 #[test]
