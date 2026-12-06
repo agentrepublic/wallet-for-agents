@@ -297,7 +297,7 @@ impl Call<'_> {
                     format!(
                         "compare the recent transactions of {} in a block explorer with the \
                          payments you meant to make; then move {} away and repeat. Without this \
-                         file the wallet cannot recognise earlier payments",
+                         file the wallet cannot recognize earlier payments",
                         self.owner.to_checksum(None),
                         self.paths.log.display()
                     ),
@@ -614,7 +614,7 @@ impl Call<'_> {
             format!(
                 "look up the hashes in a block explorer. If one is there, the payment went \
                  through: repeat with --rpc of an endpoint that shows its receipt. If none is \
-                 there, move {} away and repeat. Without this file the wallet cannot recognise \
+                 there, move {} away and repeat. Without this file the wallet cannot recognize \
                  earlier payments",
                 self.paths.log.display()
             )

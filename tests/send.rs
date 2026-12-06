@@ -736,7 +736,7 @@ fn nonce_used_without_a_visible_receipt_stops_every_send_until_the_receipt_shows
                 "look up the hashes in a block explorer. If one is there, the payment went \
                  through: repeat with --rpc of an endpoint that shows its receipt. If none is \
                  there, move {log} away and repeat. Without this file the wallet cannot \
-                 recognise earlier payments"
+                 recognize earlier payments"
             )
         );
     }
@@ -1364,7 +1364,7 @@ fn unreadable_line_or_newer_format_stops_before_signing() {
             format!(
                 "compare the recent transactions of {} in a block explorer with the payments \
                  you meant to make; then move {file} away and repeat. Without this file the \
-                 wallet cannot recognise earlier payments",
+                 wallet cannot recognize earlier payments",
                 wallet.address
             )
         );
