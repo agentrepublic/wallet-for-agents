@@ -483,6 +483,60 @@ fn existing_directory_keeps_its_mode_and_exposed_key_is_reported() {
 }
 
 #[test]
+fn permission_warnings_give_a_shell_command_that_works_for_any_path() {
+    let scratch = Scratch::new("quoted");
+    // A neighbour that an unquoted path with a space would also name.
+    let neighbour = scratch.home("my");
+    fs::create_dir_all(&neighbour).unwrap();
+    set_mode(&neighbour, 0o755);
+
+    for name in ["my wallet", "it's my wallet"] {
+        let home = scratch.home(name);
+        call("init", &home, None);
+        set_mode(&home, 0o755);
+        set_mode(&home.join("key"), 0o644);
+
+        let exposed = call("address", &home, None);
+        assert_eq!(
+            warning_codes(&exposed),
+            ["INSECURE_PERMISSIONS", "INSECURE_PERMISSIONS"]
+        );
+        let quoted = |path: &Path| format!("'{}'", path.to_str().unwrap().replace('\'', r"'\''"));
+        let messages: Vec<&str> = exposed.envelope["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|warning| warning["message"].as_str().unwrap())
+            .collect();
+        assert!(
+            messages[0].ends_with(&format!("; run: chmod 700 {}", quoted(&home))),
+            "{}",
+            messages[0]
+        );
+        assert!(
+            messages[1].ends_with(&format!("; run: chmod 600 {}", quoted(&home.join("key")))),
+            "{}",
+            messages[1]
+        );
+
+        // The suggested commands, run by a shell, fix exactly these paths.
+        for message in messages {
+            let (_, command) = message.split_once("; run: ").unwrap();
+            let status = Command::new("sh")
+                .args(["-c", command])
+                .stdin(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "{command}");
+        }
+        assert_eq!(mode(&home), 0o700, "{name}");
+        assert_eq!(mode(&home.join("key")), 0o600, "{name}");
+        assert!(warning_codes(&call("address", &home, None)).is_empty());
+    }
+    assert_eq!(mode(&neighbour), 0o755);
+}
+
+#[test]
 fn address_works_when_the_network_is_unreachable() {
     let scratch = Scratch::new("offline");
     let home = scratch.home("wallet");

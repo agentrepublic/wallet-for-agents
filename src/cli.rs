@@ -178,13 +178,19 @@ fn wallet_command(
         .map(|exposed| Warning {
             code: WarningCode::InsecurePermissions,
             message: format!(
-                "{path} can be accessed by other users; run: chmod {mode:o} {path}",
+                "{path} can be accessed by other users; run: chmod {mode:o} {quoted}",
                 path = exposed.path.display(),
                 mode = exposed.private_mode,
+                quoted = shell_quote(&exposed.path.display().to_string()),
             ),
         })
         .collect();
     response
+}
+
+/// `text` as one shell word: in single quotes, each `'` written as `'\''`.
+fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
 }
 
 /// The absolute data directory: `--home`, or `$HOME/.wallet-for-agents`.
