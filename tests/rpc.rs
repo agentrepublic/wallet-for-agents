@@ -157,6 +157,42 @@ fn a_revert_outside_a_contract_call_moves_on_to_the_next_endpoint() {
 }
 
 #[test]
+fn a_revert_message_loses_the_endpoint_url_and_its_parts() {
+    let key = "k3y0nly4t3st";
+    let given = std::sync::Arc::new(std::sync::OnceLock::<String>::new());
+    let stub = Stub::chain(1, {
+        let given = std::sync::Arc::clone(&given);
+        move |request| {
+            let url = given.get().cloned().unwrap_or_default();
+            Reply::Error(
+                3,
+                format!(
+                    "execution reverted at {url}, path and query {}",
+                    request.target
+                ),
+            )
+        }
+    });
+    let authority = stub.url();
+    let authority = authority
+        .trim_start_matches("http://")
+        .trim_end_matches('/');
+    let url = format!("http://user:{key}@{authority}/v2/{key}?apikey={key}");
+    given.set(url.clone()).unwrap();
+    let mut client = Client::new(1, &[url], soon());
+    let answer = client.call("eth_call", json!([]), |value| Some(value.clone()));
+    // Control: the node did receive the key in the path and the query.
+    assert!(stub.requests()[1].target.contains(key));
+    assert_eq!(
+        answer,
+        Err(RpcError::Substantive {
+            message: "execution reverted at http://127.0.0.1, path and query <hidden>?<hidden>"
+                .to_owned()
+        })
+    );
+}
+
+#[test]
 fn no_usable_endpoint_lists_every_host_with_its_reason() {
     let refusing = Stub::chain(1, |_| Reply::Http(429, String::new(), Vec::new()));
     let networks = [Network {

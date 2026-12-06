@@ -692,6 +692,64 @@ fn node_messages_reach_the_output_cut_and_inside_one_string() {
 }
 
 #[test]
+fn a_node_that_repeats_the_rpc_url_does_not_bring_its_key_to_the_output() {
+    let scratch = Scratch::new("node-repeats-url");
+    let (home, _) = new_wallet(&scratch);
+    let key = "k3y0nly4t3st";
+    let given = std::sync::Arc::new(std::sync::OnceLock::<String>::new());
+    let stub = Stub::chain(1, {
+        let given = std::sync::Arc::clone(&given);
+        move |request| {
+            let url = given.get().cloned().unwrap_or_default();
+            // The whole URL, the same URL without the port, and the path
+            // and query that the node received.
+            let message = format!(
+                "request to {url} was refused; see http://user:{key}@127.0.0.1{} or {}",
+                request.target, request.target
+            );
+            Reply::Error(-32000, message)
+        }
+    });
+    let authority = stub.url();
+    let authority = authority
+        .trim_start_matches("http://")
+        .trim_end_matches('/');
+    let url = format!("http://user:{key}@{authority}/v2/{key}?apikey={key}");
+    given.set(url.clone()).unwrap();
+    // Control: the argument carries the key.
+    assert!(url.contains(key));
+    let hash = format!("0x{}", "ab".repeat(32));
+    for args in [
+        vec!["balance", "--chain", "ethereum", "--rpc", &url],
+        vec!["tx", &hash, "--chain", "ethereum", "--rpc", &url],
+    ] {
+        let call = run_in(&home, &args);
+        // The node did repeat the key: it got the path and the query.
+        assert!(
+            stub.requests()
+                .iter()
+                .any(|request| request.target.contains(key))
+        );
+        assert!(
+            call.stdout
+                .contains("was refused; see http://<hidden>@127.0.0.1<hidden>"),
+            "{args:?}: {}",
+            call.stdout
+        );
+        assert!(
+            !call.stdout.contains(key),
+            "stdout: {args:?}: {}",
+            call.stdout
+        );
+        assert!(
+            !call.stderr.contains(key),
+            "stderr: {args:?}: {}",
+            call.stderr
+        );
+    }
+}
+
+#[test]
 fn rpc_access_keys_never_reach_the_output() {
     let scratch = Scratch::new("rpc-key");
     let (home, _) = new_wallet(&scratch);

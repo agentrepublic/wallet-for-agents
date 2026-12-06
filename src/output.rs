@@ -271,6 +271,43 @@ pub fn rpc_endpoint_for_display(url: &str) -> Option<String> {
     Some(format!("{scheme}://{host}"))
 }
 
+/// Removes an RPC URL from text that a node sent: the whole `url` becomes
+/// its scheme and host, and its user part, path, query and fragment,
+/// wherever else they stand in `text`, become `<hidden>`. A node may repeat the address
+/// it was asked at in an error message, and these parts often carry an
+/// access key.
+pub fn hide_rpc_url(text: &str, url: &str) -> String {
+    let display = rpc_endpoint_for_display(url).unwrap_or_else(|| "<hidden>".to_owned());
+    let mut shown = text.replace(url, &display);
+    let mut parts = url_parts(url);
+    // A longer part first, so that a shorter one inside it cannot leave the
+    // rest of it behind.
+    parts.sort_by_key(|part| std::cmp::Reverse(part.len()));
+    for part in parts {
+        shown = shown.replace(part, "<hidden>");
+    }
+    shown
+}
+
+/// The user part, the path, the query and the fragment of a URL, those
+/// that are not empty; a path of only `/` is left out.
+fn url_parts(url: &str) -> Vec<&str> {
+    let Some((_, rest)) = url.split_once("://") else {
+        return Vec::new();
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, rest) = rest.split_at(authority_end);
+    let (before_fragment, fragment) = rest.split_once('#').unwrap_or((rest, ""));
+    let (path, query) = before_fragment
+        .split_once('?')
+        .unwrap_or((before_fragment, ""));
+    let user = authority.rfind('@').map_or("", |at| &authority[..at]);
+    [user, path, query, fragment]
+        .into_iter()
+        .filter(|part| !part.is_empty() && *part != "/")
+        .collect()
+}
+
 /// Replaces every `http` or `https` URL in `text` with its scheme and host,
 /// so that a message that repeats an argument does not show an access key
 /// in the path, the query or the user part of an RPC URL.
@@ -448,6 +485,35 @@ mod tests {
         assert_eq!(hide_urls("no url here"), "no url here");
         assert_eq!(hide_urls(&format!("https://{key}")), "https://k3y0nly4test");
         assert_eq!(hide_urls(&format!("x https:///{key}")), "x <url>");
+    }
+
+    #[test]
+    fn node_text_does_not_repeat_the_rpc_url_or_its_parts() {
+        let key = "k3y0nly4test";
+        let url = format!("https://user:{key}@rpc.example.org:8545/v2/{key}?apikey={key}#{key}");
+        let text = format!(
+            "refused {url}; also https://user:{key}@rpc.example.org/v2/{key}?apikey={key} \
+             and /v2/{key} and apikey={key} for user:{key}"
+        );
+        // Control: the text carries the key.
+        assert!(text.contains(key));
+        let shown = hide_rpc_url(&text, &url);
+        assert!(!shown.contains(key), "{shown}");
+        assert_eq!(
+            shown,
+            "refused https://rpc.example.org; also https://<hidden>@rpc.example.org<hidden>?<hidden> \
+             and <hidden> and <hidden> for <hidden>"
+        );
+        // A URL without a user part, path or query leaves the text as it is.
+        let plain = "https://rpc.example.org/";
+        assert_eq!(
+            hide_rpc_url("rate limited at /v1", plain),
+            "rate limited at /v1"
+        );
+        assert_eq!(
+            hide_rpc_url("refused https://rpc.example.org/", plain),
+            "refused https://rpc.example.org"
+        );
     }
 
     #[test]

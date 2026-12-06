@@ -235,7 +235,9 @@ impl Client {
                     Some(id) => return Attempt::WrongChain(id),
                     None => return Attempt::Unusable("the chain id is not a number".to_owned()),
                 },
-                Ok(Err(error)) => return error_attempt("eth_chainId", &error),
+                Ok(Err(error)) => {
+                    return error_attempt("eth_chainId", &error, &self.endpoints[index].url);
+                }
                 Err(reason) => return Attempt::Unusable(reason),
             }
         }
@@ -244,7 +246,7 @@ impl Client {
                 Some(value) => Attempt::Answer(value),
                 None => Attempt::Unusable(format!("the answer to {method} is not usable")),
             },
-            Ok(Err(error)) => error_attempt(method, &error),
+            Ok(Err(error)) => error_attempt(method, &error, &self.endpoints[index].url),
             Err(reason) => Attempt::Unusable(reason),
         }
     }
@@ -297,13 +299,16 @@ const SUBSTANTIVE_METHODS: [&str; 2] = ["eth_call", "eth_estimateGas"];
 
 /// The attempt that a JSON-RPC `error` object in answer to `method` stands
 /// for. Only a contract call or a gas estimate can be refused for a revert
-/// or missing funds; any other error moves on to the next endpoint.
-fn error_attempt<T>(method: &str, error: &Value) -> Attempt<T> {
+/// or missing funds; any other error moves on to the next endpoint. The
+/// message of the node loses the endpoint `url` and its parts that may
+/// carry an access key before it is cut to the length a response may hold.
+fn error_attempt<T>(method: &str, error: &Value, url: &str) -> Attempt<T> {
     let code = error.get("code").and_then(Value::as_i64);
     let message = error
         .get("message")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    let message = &output::hide_rpc_url(message, url);
     let lower = message.to_ascii_lowercase();
     // Code 3 is the execution error of a reverted call (EIP-1474 and the
     // execution API); nodes that use another code still say "revert".
@@ -449,7 +454,7 @@ mod tests {
             ),
         ];
         for (method, error, substantive) in cases {
-            let attempt: Attempt<()> = error_attempt(method, &error);
+            let attempt: Attempt<()> = error_attempt(method, &error, "https://rpc.example.org");
             assert_eq!(
                 matches!(attempt, Attempt::Substantive(_)),
                 substantive,
