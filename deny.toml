@@ -8,3 +8,10 @@ allow = ["MIT", "Apache-2.0", "Unicode-3.0", "BSD-3-Clause", "Zlib"]
 # Dependencies come only from crates.io.
 unknown-registry = "deny"
 unknown-git = "deny"
+
+[advisories]
+# An ignore that no longer matches anything fails the check, so it cannot outlive its cause.
+unused-ignored-advisory = "deny"
+ignore = [
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 comes from k256 0.13, which alloy 2.7.0 requires; no fixed 0.5.x exists. Remove when alloy moves to k256 0.14.", expiry = "2027-03-01", allow = ["elliptic-curve"] },
+]
