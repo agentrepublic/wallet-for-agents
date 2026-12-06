@@ -336,23 +336,26 @@ fn transport_reason(error: &ureq::Error) -> String {
     }
 }
 
+/// The hexadecimal digits of a JSON-RPC quantity: `0x` and 1 to `max`
+/// hexadecimal digits, nothing else. The parsers of the standard library
+/// and of `U256` would also take a sign or `_`.
+fn quantity_digits(value: &Value, max: usize) -> Option<&str> {
+    let digits = value.as_str()?.strip_prefix("0x")?;
+    let valid = !digits.is_empty()
+        && digits.len() <= max
+        && digits.bytes().all(|byte| byte.is_ascii_hexdigit());
+    valid.then_some(digits)
+}
+
 /// Parses a JSON-RPC quantity (`"0x..."`, without leading zeros required)
 /// that fits in 64 bits.
 pub fn parse_quantity_u64(value: &Value) -> Option<u64> {
-    let digits = value.as_str()?.strip_prefix("0x")?;
-    if digits.is_empty() || digits.len() > 16 {
-        return None;
-    }
-    u64::from_str_radix(digits, 16).ok()
+    u64::from_str_radix(quantity_digits(value, 16)?, 16).ok()
 }
 
 /// Parses a JSON-RPC quantity of up to 256 bits.
 pub fn parse_quantity_u256(value: &Value) -> Option<alloy_primitives::U256> {
-    let digits = value.as_str()?.strip_prefix("0x")?;
-    if digits.is_empty() || digits.len() > 64 {
-        return None;
-    }
-    alloy_primitives::U256::from_str_radix(digits, 16).ok()
+    alloy_primitives::U256::from_str_radix(quantity_digits(value, 64)?, 16).ok()
 }
 
 /// Parses JSON-RPC data (`"0x..."`, an even number of hexadecimal digits).
@@ -369,12 +372,39 @@ mod tests {
     fn quantities_and_data() {
         assert_eq!(parse_quantity_u64(&json!("0x2105")), Some(8453));
         assert_eq!(parse_quantity_u64(&json!("0x0")), Some(0));
-        for bad in [json!("2105"), json!("0x"), json!(8453), json!("0xg")] {
-            assert_eq!(parse_quantity_u64(&bad), None, "{bad}");
-        }
+        assert_eq!(
+            parse_quantity_u64(&json!("0xffffffffffffffff")),
+            Some(u64::MAX)
+        );
         assert_eq!(
             parse_quantity_u256(&json!("0xde0b6b3a7640000")),
             Some(alloy_primitives::U256::from(1_000_000_000_000_000_000u64))
+        );
+        assert_eq!(
+            parse_quantity_u256(&json!(format!("0x{}", "f".repeat(64)))),
+            Some(alloy_primitives::U256::MAX)
+        );
+        let bad = [
+            json!("2105"),
+            json!("0x"),
+            json!(8453),
+            json!("0xg"),
+            json!("0x+1"),
+            json!("0x-1"),
+            json!("0x1_0"),
+            json!("0x_1"),
+            json!("0x1_"),
+            json!("0x 1"),
+            json!("0X1"),
+        ];
+        for value in &bad {
+            assert_eq!(parse_quantity_u64(value), None, "{value}");
+            assert_eq!(parse_quantity_u256(value), None, "{value}");
+        }
+        assert_eq!(parse_quantity_u64(&json!("0x1ffffffffffffffff")), None);
+        assert_eq!(
+            parse_quantity_u256(&json!(format!("0x1{}", "0".repeat(64)))),
+            None
         );
         assert_eq!(parse_data(&json!("0x")), Some(vec![]));
         assert_eq!(parse_data(&json!("0x0a0b")), Some(vec![10, 11]));
