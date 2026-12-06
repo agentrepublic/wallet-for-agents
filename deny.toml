@@ -1,8 +1,10 @@
 # Configuration of `cargo deny check`, which CI runs on every change.
 
 [licenses]
-# Licenses that a dependency may use.
-allow = ["MIT", "Apache-2.0", "Unicode-3.0", "BSD-3-Clause", "Zlib"]
+# Licenses that a dependency may use. ISC comes with the TLS stack of the
+# HTTP client (ring, rustls-webpki, untrusted); CDLA-Permissive-2.0 with its
+# bundled root certificates (webpki-roots).
+allow = ["MIT", "Apache-2.0", "Unicode-3.0", "BSD-3-Clause", "Zlib", "ISC", "CDLA-Permissive-2.0"]
 
 [sources]
 # Dependencies come only from crates.io.
