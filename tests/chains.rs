@@ -74,8 +74,9 @@ fn empty_chain(chain_id: u64) -> Stub {
 }
 
 /// A stub that answers the fee questions of `address --chain` with
-/// numbers recorded from public endpoints on 2026-12-04.
-fn recorded_chain(chain_id: u64, base_fee: &str, tip: &str) -> Stub {
+/// numbers recorded from public endpoints on 2026-12-04, and with
+/// `operator_fee` wei from `getOperatorFee`.
+fn recorded_chain(chain_id: u64, base_fee: &str, tip: &str, operator_fee: u64) -> Stub {
     let (base_fee, tip) = (base_fee.to_owned(), tip.to_owned());
     Stub::chain(chain_id, move |request| match request.method.as_str() {
         "eth_getBlockByNumber" => {
@@ -88,8 +89,8 @@ fn recorded_chain(chain_id: u64, base_fee: &str, tip: &str) -> Stub {
                 // getL1FeeUpperBound on Base: 2 674 480 576 390 wei.
                 Reply::Result(json!(format!("0x{:064x}", 0x26e_b376_f786_u64)))
             } else if data.starts_with("0x275aedd2") {
-                // getOperatorFee on Base: zero.
-                Reply::Result(json!(format!("0x{:064x}", 0)))
+                // getOperatorFee; the answer recorded on Base is zero.
+                Reply::Result(json!(format!("0x{operator_fee:064x}")))
             } else {
                 Reply::Error(3, "execution reverted".to_owned())
             }
@@ -111,6 +112,7 @@ fn gas_budget_follows_the_formula_on_answers_recorded_from_three_chains() {
             1,
             "0x1d5bd534",
             "0x546",
+            0,
             "0.00063",
             "630000000000000",
         ),
@@ -120,6 +122,7 @@ fn gas_budget_follows_the_formula_on_answers_recorded_from_three_chains() {
             42161,
             "0x132c2c0",
             "0x0",
+            0,
             "0.000026",
             "26000000000000",
         ),
@@ -130,17 +133,33 @@ fn gas_budget_follows_the_formula_on_answers_recorded_from_three_chains() {
             8453,
             "0x4c4b40",
             "0xf4240",
+            0,
             "0.000023",
             "23000000000000",
         ),
+        // The same with an operator fee chosen for this test:
+        // 22 556 883 458 340 + 5 000 000 000 000 = 27 556 883 458 340.
+        (
+            "base",
+            8453,
+            "0x4c4b40",
+            "0xf4240",
+            5_000_000_000_000,
+            "0.000028",
+            "28000000000000",
+        ),
     ];
-    for (name, chain_id, base_fee, tip, amount, units) in cases {
-        let stub = recorded_chain(chain_id, base_fee, tip);
+    for (name, chain_id, base_fee, tip, operator_fee, amount, units) in cases {
+        let stub = recorded_chain(chain_id, base_fee, tip, operator_fee);
         let call = run_in(&home, &["address", "--chain", name, "--rpc", &stub.url()]);
         let data = call.data();
         assert_eq!(data["address"], address.as_str());
         assert_eq!(data["chain"], format!("eip155:{chain_id}"));
-        assert_eq!(data["gas_budget"], eth("ETH", amount, units), "{name}");
+        assert_eq!(
+            data["gas_budget"],
+            eth("ETH", amount, units),
+            "{name}, operator fee {operator_fee}"
+        );
         assert_eq!(warning_codes(&call), Vec::<String>::new());
         let oracle_calls: Vec<String> = stub
             .requests()
@@ -170,7 +189,7 @@ fn gas_budget_follows_the_formula_on_answers_recorded_from_three_chains() {
 fn address_on_a_chain_lists_the_assets_it_accepts() {
     let scratch = Scratch::new("accepts");
     let (home, _) = new_wallet(&scratch);
-    let stub = recorded_chain(1, "0x1d5bd534", "0x546");
+    let stub = recorded_chain(1, "0x1d5bd534", "0x546", 0);
     let call = run_in(&home, &["address", "--chain", "1", "--rpc", &stub.url()]);
     assert_eq!(
         call.data()["accepts"],
