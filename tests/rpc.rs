@@ -326,6 +326,68 @@ fn a_null_receipt_from_one_endpoint_is_not_final() {
 }
 
 #[test]
+fn a_failed_latest_block_moves_on_to_the_next_endpoint() {
+    let hash = format!("0x{}", "ab".repeat(32));
+    // An endpoint that shows the receipt in block 5 and answers the latest
+    // block 9, or is rate limited on it.
+    let endpoint = |rate_limited: bool| {
+        Stub::chain(1, move |request| match request.method.as_str() {
+            "eth_getTransactionReceipt" => Reply::Result(json!({
+                "transactionHash": request.params[0],
+                "blockNumber": "0x5",
+                "status": "0x1",
+            })),
+            "eth_blockNumber" if rate_limited => {
+                Reply::Http(429, "rate limited".to_owned(), Vec::new())
+            }
+            "eth_blockNumber" => Reply::Result(json!("0x9")),
+            _ => Reply::Error(-32601, "method not found".to_owned()),
+        })
+    };
+    let limited = || endpoint(true);
+    let envelope = |endpoints: &[&Stub]| {
+        let network = Network {
+            chain: *chains::by_name("ethereum").unwrap(),
+            endpoints: endpoints.iter().map(|stub| stub.url()).collect(),
+        };
+        serde_json::to_value(cli::transaction(&network, &hash, false, soon()).envelope()).unwrap()
+    };
+
+    let (first, second) = (limited(), endpoint(false));
+    let data = envelope(&[&first, &second])["data"].clone();
+    assert_eq!(data["status"], "confirmed");
+    assert_eq!(data["block"], 5);
+    // 9 - 5 + 1, counted on the endpoint that gave the latest block.
+    assert_eq!(data["confirmations"], 5);
+    assert_eq!(
+        second.methods(),
+        [
+            "eth_chainId",
+            "eth_getTransactionReceipt",
+            "eth_blockNumber"
+        ]
+    );
+
+    // A receipt that one endpoint showed is never reported as unknown:
+    // when no endpoint counts its confirmations, the call is unavailable.
+    let without = Stub::chain(1, |request| match request.method.as_str() {
+        "eth_getTransactionReceipt" => Reply::Result(Value::Null),
+        _ => Reply::Result(json!("0x9")),
+    });
+    for (first, second) in [(limited(), limited()), (limited(), without)] {
+        let error = envelope(&[&first, &second])["error"].clone();
+        assert_eq!(error["code"], "RPC_UNAVAILABLE");
+        assert_eq!(error["retryable"], true);
+        assert_eq!(error["details"]["tried"][0]["reason"], "HTTP status 429");
+        assert!(
+            second
+                .methods()
+                .contains(&"eth_getTransactionReceipt".to_owned())
+        );
+    }
+}
+
+#[test]
 fn balance_of_several_chains_reports_a_failed_chain_inside_the_answer() {
     let ethereum = Stub::chain(1, |request| match request.method.as_str() {
         "eth_getBalance" => Reply::Result(json!("0xde0b6b3a7640000")),
