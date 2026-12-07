@@ -323,6 +323,20 @@ fn token_payment_without_a_transfer_event_fails() {
     let error = call.error();
     assert_eq!(error["code"], "TX_FAILED");
     assert_eq!(error["details"]["failure"], "no_transfer_event");
+    // The wallet does not claim that nothing was paid: a token may move
+    // funds without its event.
+    let message = error["message"].as_str().unwrap();
+    assert!(
+        message.ends_with("the wallet cannot confirm the payment"),
+        "{message}"
+    );
+    assert!(
+        error["hint"]
+            .as_str()
+            .unwrap()
+            .starts_with("check the balance of the recipient before you repeat the payment"),
+        "{error}"
+    );
     let hash = error["details"]["hash"].as_str().unwrap().to_owned();
     assert_eq!(
         error["details"]["fee"]["units"],

@@ -1598,11 +1598,12 @@ impl Call<'_> {
                 FailureKind::NoTransferEvent => (
                     format!(
                         "the transaction is in block {}, but the token contract shows no \
-                         transfer from the wallet to the recipient; the payment is not done",
+                         transfer from the wallet to the recipient; the wallet cannot confirm \
+                         the payment",
                         receipt.block
                     ),
-                    "check the token contract and the balance of the recipient before paying \
-                     another way",
+                    "check the balance of the recipient before you repeat the payment: the \
+                     token may have moved it without the event, and a repeat would pay again",
                 ),
             };
             let mut failure = Failure::new(ErrorCode::TxFailed, message, hint);
