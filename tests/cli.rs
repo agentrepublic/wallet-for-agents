@@ -211,6 +211,7 @@ fn schema_lists_error_codes_with_retryable() {
             {"code": "SEND_REJECTED", "retryable": false},
             {"code": "TX_FAILED", "retryable": false},
             {"code": "LOG_UNREADABLE", "retryable": false},
+            {"code": "TOKENS_LEFT_BEHIND", "retryable": false},
         ])
     );
     assert_eq!(
@@ -220,7 +221,9 @@ fn schema_lists_error_codes_with_retryable() {
             "GAS_ESTIMATE_UNAVAILABLE",
             "PREVIOUS_SEND_FINISHED",
             "STATUS_UNKNOWN",
-            "REPLACEMENT_UNAFFORDABLE"
+            "REPLACEMENT_UNAFFORDABLE",
+            "RECIPIENT_IS_SELF",
+            "AMOUNT_DIFFERS"
         ])
     );
     assert_eq!(schema["version"], env!("CARGO_PKG_VERSION"));

@@ -15,6 +15,19 @@ pub const DEV_ACCOUNT: &str = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
 /// The bytecode of `tests/fixtures/answering_contract.asm`.
 pub const ANSWERING_CONTRACT: &str = include_str!("../fixtures/answering_contract.hex");
 
+/// The bytecode of `tests/fixtures/test_token.asm`.
+pub const TEST_TOKEN: &str = include_str!("../fixtures/test_token.hex");
+
+/// Modes of the test token, the bits of its storage slot 1.
+pub mod mode {
+    /// It logs no `Transfer` event.
+    pub const NO_EVENT: u64 = 1;
+    /// It returns no value, as USDT on Ethereum does.
+    pub const NO_RETURN: u64 = 2;
+    /// The `Transfer` event comes from the contract in slot 3.
+    pub const FOREIGN_EVENT: u64 = 4;
+}
+
 /// A running `anvil`, killed when dropped.
 pub struct Anvil {
     child: Child,
@@ -76,24 +89,34 @@ impl Anvil {
     }
 
     /// Sends a transaction with `eth_sendTransaction` and waits until its
-    /// block is visible; returns the hash. With automatic mining, `anvil`
-    /// answers before the new block shows in `eth_blockNumber`, so a call
-    /// right after it could still see the block before.
+    /// block is visible; returns the hash.
     pub fn send_transaction(&self, transaction: Value) -> String {
         let hash = self.submit(transaction);
+        assert!(
+            !self.mined_receipt(&hash).is_null(),
+            "the block of {hash} is not visible after 10 s"
+        );
+        hash
+    }
+
+    /// The receipt of `hash` once its block is visible, or `null` when it
+    /// is not within 10 s. With automatic mining, `anvil` answers a sent
+    /// transaction as soon as its pool holds it and mines the block in a
+    /// task of its own: a read right after the answer can find no receipt
+    /// yet, and the new block may not show in `eth_blockNumber` yet.
+    pub fn mined_receipt(&self, hash: &str) -> Value {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let receipt = self.call("eth_getTransactionReceipt", json!([hash]));
             if let Some(block) = receipt["blockNumber"].as_str() {
                 let block = u64::from_str_radix(block.trim_start_matches("0x"), 16).unwrap();
                 if self.block_number() >= block {
-                    return hash;
+                    return receipt;
                 }
             }
-            assert!(
-                Instant::now() < deadline,
-                "the block of {hash} is not visible after 10 s"
-            );
+            if Instant::now() >= deadline {
+                return Value::Null;
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -155,7 +178,48 @@ impl Anvil {
         }
     }
 
-    /// Sets the token balance of `owner` in the answering contract.
+    /// Makes `contract` the test token with `decimals` and `symbol`, in
+    /// `mode`, without balances.
+    pub fn install_test_token(&self, contract: &str, decimals: u8, symbol: &str, mode: u64) {
+        self.call(
+            "anvil_setCode",
+            json!([contract, format!("0x{}", TEST_TOKEN.trim())]),
+        );
+        self.set_answer(contract, DECIMALS, &word(u64::from(decimals)));
+        self.set_answer(contract, SYMBOL, &abi_string(symbol));
+        self.set_token_mode(contract, mode);
+    }
+
+    /// Sets the mode bits of the test token.
+    pub fn set_token_mode(&self, contract: &str, mode: u64) {
+        self.set_slot(contract, word(1), word(mode));
+    }
+
+    /// Makes the test token give recipients `units` less than it takes.
+    pub fn set_holdback(&self, contract: &str, units: u64) {
+        self.set_slot(contract, word(2), word(units));
+    }
+
+    /// Makes the test token at `contract` have the contract at `emitter`
+    /// log its `Transfer` events in mode [`mode::FOREIGN_EVENT`].
+    pub fn set_emitter(&self, contract: &str, emitter: &str) {
+        let mut value = [0u8; 32];
+        value[12..].copy_from_slice(&address_bytes(emitter));
+        self.set_slot(contract, word(3), value);
+    }
+
+    /// The token balance of `owner`, as `balanceOf` answers.
+    pub fn token_balance(&self, contract: &str, owner: &str) -> u128 {
+        let data = format!("0x70a08231{:0>64}", owner.trim_start_matches("0x"));
+        let answer = self.call(
+            "eth_call",
+            json!([{"to": contract, "data": data}, "latest"]),
+        );
+        u128::from_str_radix(answer.as_str().unwrap().trim_start_matches("0x"), 16).unwrap()
+    }
+
+    /// Sets the token balance of `owner` in the answering contract or the test
+    /// token.
     pub fn set_token_balance(&self, contract: &str, owner: &str, units: u128) {
         let mut slot = [0u8; 32];
         slot[12..].copy_from_slice(&address_bytes(owner));

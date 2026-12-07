@@ -610,6 +610,114 @@ fn address_without_a_chain_makes_no_network_request() {
 }
 
 #[test]
+fn key_is_never_printed_by_token_payments_and_payments_of_all() {
+    // Chain 1 with the test token as both known tokens; the wallet key is
+    // in a key file, and in the variable, with and without 0x.
+    let node = Anvil::start(1, &[]);
+    let usdc = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48";
+    let usdt = "0xdAC17F958D2ee523a2206206994597C13D831ec7";
+    node.install_test_token(usdc, 6, "USDC", 0);
+    node.install_test_token(usdt, 6, "USDT", 0);
+    let scratch = Scratch::new("secret-token");
+    let paying = scratch.home("paying");
+    let created = call("init", &paying, None);
+    let file_address = created.data()["address"].as_str().unwrap().to_owned();
+    let file_text = fs::read_to_string(paying.join("key")).unwrap();
+    let file_digits = file_text.trim().trim_start_matches("0x").to_owned();
+    let (key, key_address) = KNOWN_PAIRS[1];
+    let with_0x = format!("0x{key}");
+    let keys: [(Option<&str>, &str, &str); 3] = [
+        (None, &file_digits, &file_address),
+        (Some(key), key, key_address),
+        (Some(&with_0x), key, key_address),
+    ];
+    for (number, (variable, digits, address)) in keys.into_iter().enumerate() {
+        // The last two keys are one wallet: each round pays its own
+        // recipient.
+        let to = format!("0x{:040x}", 0xdead_0000_u64 + number as u64);
+        node.set_balance(address, 10u128.pow(18));
+        node.set_token_balance(usdc, address, 5_000_000);
+        node.set_token_balance(usdt, address, 0);
+        node.set_holdback(usdc, 0);
+        node.set_token_mode(usdc, 0);
+        let send = |args: &[&str]| {
+            let mut process = wallet("send", &paying, variable);
+            process.args(["--chain", "ethereum", "--rpc", &node.url, "--timeout", "20"]);
+            process.args(["--to", &to]).args(args);
+            for name in PROXY_VARIABLES {
+                process.env_remove(name);
+            }
+            run_command(&mut process)
+        };
+        let mut calls = Vec::new();
+        // A token payment, its dry run, and one with AMOUNT_DIFFERS.
+        calls.push(send(&["--token", "USDC", "--amount", "1", "--dry-run"]));
+        calls.push(send(&["--token", "USDC", "--amount", "1"]));
+        node.set_holdback(usdc, 1);
+        calls.push(send(&["--token", "USDC", "--amount", "2"]));
+        node.set_holdback(usdc, 0);
+        // A payment without its Transfer event.
+        node.set_token_mode(usdc, 1);
+        calls.push(send(&["--token", "USDC", "--amount", "0.5"]));
+        node.set_token_mode(usdc, 0);
+        // All of the native coin with a token left, then all of the token,
+        // then all of the native coin.
+        calls.push(send(&["--amount", "all"]));
+        calls.push(send(&["--token", "USDC", "--amount", "all", "--dry-run"]));
+        calls.push(send(&["--token", "USDC", "--amount", "all"]));
+        calls.push(send(&["--amount", "all", "--dry-run"]));
+        calls.push(send(&["--amount", "all"]));
+        // tx of the payment with AMOUNT_DIFFERS, which the log knows.
+        let hash = calls[2].data()["hash"].as_str().unwrap().to_owned();
+        let mut tx = wallet("tx", &paying, variable);
+        tx.args([&hash, "--chain", "ethereum", "--rpc", &node.url]);
+        for name in PROXY_VARIABLES {
+            tx.env_remove(name);
+        }
+        calls.push(run_command(&mut tx));
+        let codes: Vec<&str> = calls
+            .iter()
+            .map(|call| {
+                call.envelope["error"]["code"]
+                    .as_str()
+                    .or_else(|| call.envelope["warnings"][0]["code"].as_str())
+                    .unwrap_or("ok")
+            })
+            .collect();
+        assert_eq!(
+            codes,
+            [
+                "ok",
+                "ok",
+                "AMOUNT_DIFFERS",
+                "TX_FAILED",
+                "TOKENS_LEFT_BEHIND",
+                "ok",
+                "ok",
+                "ok",
+                "ok",
+                "AMOUNT_DIFFERS"
+            ],
+            "{digits}"
+        );
+        // Control: the answers carry the new fields.
+        assert!(calls[4].stdout.contains("\"tokens\""));
+        assert!(calls[3].stdout.contains("no_transfer_event"));
+        assert!(calls[9].stdout.contains("\"sent\""));
+        for (number, call) in calls.iter().enumerate() {
+            check_not_printed(call, &paying, digits, &format!("token call {number}"));
+        }
+    }
+    // Control: the log holds the signed token payments of each key.
+    let logs = entries(&paying.join("sends"));
+    assert_eq!(
+        logs.iter().filter(|name| name.ends_with(".jsonl")).count(),
+        2,
+        "{logs:?}"
+    );
+}
+
+#[test]
 fn key_in_chain_token_or_hash_arguments_is_not_printed() {
     let scratch = Scratch::new("key-arguments");
     let home = scratch.home("wallet");
@@ -625,7 +733,7 @@ fn key_in_chain_token_or_hash_arguments_is_not_printed() {
         (format!("0x{key}"), "INVALID_ADDRESS"),
     ] {
         let confirm = format!("duplicate:{value}");
-        let cases: [(Vec<&str>, &str); 9] = [
+        let cases: [(Vec<&str>, &str); 10] = [
             (vec!["balance", "--chain", &value], "UNKNOWN_CHAIN"),
             (vec!["address", "--chain", &value], "UNKNOWN_CHAIN"),
             (vec!["tx", &hash, "--chain", &value], "UNKNOWN_CHAIN"),
@@ -657,6 +765,13 @@ fn key_in_chain_token_or_hash_arguments_is_not_printed() {
                     &value,
                 ],
                 "INVALID_AMOUNT",
+            ),
+            (
+                vec![
+                    "send", "--chain", "1", "--rpc", &nowhere, "--to", RECIPIENT, "--amount", "1",
+                    "--token", &value,
+                ],
+                token_code,
             ),
             (
                 vec![

@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 use alloy_primitives::{Address, U256};
 use serde_json::json;
 use wallet_for_agents::chains::{self, CHAINS, Chain, MAIN_CHAINS, Network, Token};
+use wallet_for_agents::cli::TokenChoice;
 use wallet_for_agents::erc20::{self, TokenError};
 use wallet_for_agents::output::ErrorCode;
 use wallet_for_agents::rpc::{self, Client, RpcError};
@@ -240,9 +241,11 @@ fn empty_wallet_dry_run(chain: &Chain, home: &Path) -> Outcome {
         home: home.to_path_buf(),
         env_key: None,
         to: RECIPIENT.parse().expect("the recipient parses"),
-        units: U256::from(DRY_RUN_UNITS),
+        token: TokenChoice::Native,
+        amount: send::Amount::Units(U256::from(DRY_RUN_UNITS)),
         dry_run: true,
         confirm_duplicate: None,
+        confirm_leave_tokens: false,
         deadline: Instant::now() + Duration::from_secs(60),
     };
     let response = send::send(&request);

@@ -22,6 +22,7 @@ use common::stub::{Reply, Request, Stub, closed_url};
 use common::{Call, Scratch, check_output, command, new_wallet, run_command};
 use serde_json::{Value, json};
 use wallet_for_agents::chains::{Chain, Network};
+use wallet_for_agents::cli::TokenChoice;
 use wallet_for_agents::{send, sends};
 
 /// The chain id of the test node.
@@ -150,9 +151,11 @@ impl Wallet {
             home: self.home.clone(),
             env_key: None,
             to: to.parse::<Address>().unwrap(),
-            units: U256::from(units),
+            token: TokenChoice::Native,
+            amount: send::Amount::Units(U256::from(units)),
             dry_run: false,
             confirm_duplicate: None,
+            confirm_leave_tokens: false,
             deadline: Instant::now() + Duration::from_secs(seconds),
         };
         let response = send::send(&request);
@@ -614,6 +617,8 @@ fn repeat_of_a_done_payment_is_refused_unless_confirmed_with_its_hash() {
     let call = wallet.send(&anvil.url, &to, "0.001", LONG, &["--confirm", &wrong]);
     assert_eq!(call.error()["code"], "DUPLICATE_PAYMENT");
     assert_eq!(wallet.events(), one);
+    // A case of another stop changes nothing; an unknown case is a usage
+    // error.
     let call = wallet.send(
         &anvil.url,
         &to,
@@ -621,6 +626,8 @@ fn repeat_of_a_done_payment_is_refused_unless_confirmed_with_its_hash() {
         LONG,
         &["--confirm", "leave-tokens"],
     );
+    assert_eq!(call.error()["code"], "DUPLICATE_PAYMENT");
+    let call = wallet.send(&anvil.url, &to, "0.001", LONG, &["--confirm", "leave-all"]);
     assert_eq!(call.error()["code"], "USAGE");
     assert_eq!(balance(&anvil, &to), MILLI);
     assert_eq!(wallet.events(), one);
@@ -702,7 +709,11 @@ fn refusal_from_an_endpoint_that_passed_the_payment_on_is_settled_by_its_receipt
         .as_str()
         .unwrap()
         .to_owned();
-    assert!(!receipt(&anvil, &hash).is_null());
+    // The node took the transaction; its block follows the answer.
+    assert!(
+        !anvil.mined_receipt(&hash).is_null(),
+        "the node has no receipt of {hash}"
+    );
 
     let second = wallet.send(&stub.url(), &to, "0.001", LONG, &[]);
     assert_eq!(second.error()["code"], "DUPLICATE_PAYMENT");
@@ -747,6 +758,11 @@ fn nonce_used_without_a_visible_receipt_stops_every_send_until_the_receipt_shows
         .as_str()
         .unwrap()
         .to_owned();
+    // The node took the transaction; its block follows the answer.
+    assert!(
+        !anvil.mined_receipt(&hash).is_null(),
+        "the node has no receipt of {hash}"
+    );
     assert_eq!(count(&anvil, &wallet.address, "latest"), 1);
 
     let log = wallet.log().display().to_string();
@@ -2065,9 +2081,11 @@ fn request_debug_form_does_not_show_the_key() {
         home: PathBuf::from("/nowhere"),
         env_key: Some(DEV_KEY.into()),
         to: Address::ZERO,
-        units: U256::from(1),
+        token: TokenChoice::Native,
+        amount: send::Amount::Units(U256::from(1)),
         dry_run: true,
         confirm_duplicate: None,
+        confirm_leave_tokens: false,
         deadline: Instant::now(),
     };
     let text = format!("{request:?}");
@@ -2144,4 +2162,81 @@ fn receipt_of_another_transaction_does_not_settle_the_payment() {
         wallet.events(),
         [(1, "signed".into()), (1, "accepted".into())]
     );
+}
+
+#[test]
+fn line_and_paragraph_separators_of_a_node_are_printed_as_escapes() {
+    let anvil = Anvil::start(CHAIN, &[]);
+    let wallet = Wallet::new("separators");
+    anvil.set_balance(&wallet.address, ETHER);
+    let text = "execution reverted: first\u{2028}second\u{2029}third";
+    let stub = proxy(&anvil.url, move |request| {
+        (request.method == "eth_estimateGas").then(|| Reply::Error(3, text.to_owned()))
+    });
+    let call = wallet.send(&stub.url(), &recipient(95), "0.001", LONG, &[]);
+    assert_eq!(call.error()["code"], "TRANSFER_WOULD_FAIL");
+    // The text reaches the answer whole, written with escapes.
+    assert_eq!(call.error()["details"]["reason"], text);
+    assert!(
+        call.stdout.contains("first\\u2028second\\u2029third"),
+        "{}",
+        call.stdout
+    );
+    assert!(!call.stdout.contains(['\u{2028}', '\u{2029}']));
+}
+
+#[test]
+fn fee_of_a_payment_holds_the_l1_fee_and_the_operator_fee_of_its_receipt() {
+    let anvil = Anvil::start(CHAIN, &[]);
+    let wallet = Wallet::new("operator-fee");
+    anvil.set_balance(&wallet.address, ETHER);
+    // The receipts gain the fields of OP Stack: an L1 fee of 7 000 wei and
+    // an operator fee of scalar 2 500 000 and constant 300; with
+    // `daFootprintGasScalar` as after the Jovian upgrade when `jovian` is
+    // set.
+    let jovian = Arc::new(AtomicBool::new(false));
+    let node = anvil.url.clone();
+    let stub = {
+        let jovian = Arc::clone(&jovian);
+        proxy(&anvil.url, move |request| {
+            if request.method != "eth_getTransactionReceipt" {
+                return None;
+            }
+            let Reply::Result(mut receipt) = forward(&node, request) else {
+                return None;
+            };
+            if receipt.is_object() {
+                receipt["l1Fee"] = json!("0x1b58");
+                receipt["operatorFeeScalar"] = json!("0x2625a0");
+                receipt["operatorFeeConstant"] = json!("0x12c");
+                if jovian.load(Ordering::SeqCst) {
+                    receipt["operatorFeeScalar"] = json!("0x3");
+                    receipt["daFootprintGasScalar"] = json!("0x190");
+                }
+            }
+            Some(Reply::Result(receipt))
+        })
+    };
+    for (number, jovian_receipt) in [false, true].into_iter().enumerate() {
+        jovian.store(jovian_receipt, Ordering::SeqCst);
+        let amount = format!("0.00{}", number + 1);
+        let call = wallet.send(&stub.url(), &recipient(96), &amount, LONG, &[]);
+        let data = call.data();
+        assert_eq!(data["status"], "confirmed");
+        let receipt = receipt(&anvil, data["hash"].as_str().unwrap());
+        let gas = quantity(&receipt["gasUsed"]);
+        let paid = gas * quantity(&receipt["effectiveGasPrice"]);
+        // Isthmus: gas x scalar / 10^6 + constant; Jovian: gas x scalar x
+        // 100 + constant.
+        let operator = if jovian_receipt {
+            gas * 3 * 100 + 300
+        } else {
+            gas * 2_500_000 / 1_000_000 + 300
+        };
+        assert_eq!(
+            decimal(&data["fee"]["units"]),
+            paid + 7_000 + operator,
+            "jovian: {jovian_receipt}"
+        );
+    }
 }
