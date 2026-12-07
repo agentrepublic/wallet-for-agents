@@ -173,7 +173,7 @@ fn warning<'a>(call: &'a Call, code: &str) -> &'a str {
         .unwrap_or_else(|| panic!("no {code} in {}", call.envelope))
 }
 
-/// Chain 1 with both known tokens as test tokens in `mode`, and `ether`
+/// Chain 1 with both known tokens as test tokens in `token_mode`, and `ether`
 /// and `dollars` (minimal units) for the wallet.
 fn ethereum(wallet: &Wallet, token_mode: u64, ether: u128, dollars: u128) -> Anvil {
     let anvil = Anvil::start(1, &[]);

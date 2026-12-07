@@ -132,7 +132,7 @@ pub fn round_up_to_two_digits(value: U256) -> U256 {
     rounded.saturating_mul(unit)
 }
 
-/// Why a transaction in a block did not pay.
+/// Why the wallet does not count a transaction in a block as a payment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FailureKind {
     /// The execution reverted.
@@ -157,7 +157,7 @@ impl FailureKind {
 pub enum Status {
     /// A receipt shows a successful execution.
     Confirmed { block: u64, confirmations: u64 },
-    /// A receipt shows that nothing was paid.
+    /// A receipt does not show the payment.
     Failed {
         block: u64,
         confirmations: u64,
@@ -221,7 +221,7 @@ pub struct Receipt {
 }
 
 impl Receipt {
-    /// Why nothing was paid, or `None` when the payment went through. A
+    /// Why the receipt does not show the payment, or `None` when it does. A
     /// token payment needs its `Transfer` event besides a successful
     /// execution.
     pub fn failure(&self, token: Option<&TokenPayment>) -> Option<FailureKind> {

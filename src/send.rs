@@ -1046,7 +1046,7 @@ impl Call<'_> {
             (None, Pay::Units(_)) => (ErrorCode::InsufficientGas, "the amount and the fee reserve"),
             (None, Pay::All) => (
                 ErrorCode::InsufficientGas,
-                "the fee reserve and one smallest unit",
+                "the fee reserve and one minimal unit",
             ),
         };
         Err(self.shortfall(code, &native, missing, quote.reserve, quote.balance, what))

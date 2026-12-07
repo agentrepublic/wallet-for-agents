@@ -166,7 +166,9 @@ pub fn command() -> Command {
             Command::new("send")
                 .about(
                     "Send the native coin or a token. A repeat of the same command continues \
-                     the same payment and never pays twice",
+                     the same payment while it is open and does not pay the same amount again \
+                     once the wallet has seen it paid; a repeat of --amount all sends what is \
+                     left",
                 )
                 .arg(chain_arg(true))
                 .arg(

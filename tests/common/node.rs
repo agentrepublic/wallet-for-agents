@@ -218,7 +218,8 @@ impl Anvil {
         u128::from_str_radix(answer.as_str().unwrap().trim_start_matches("0x"), 16).unwrap()
     }
 
-    /// Sets the token balance of `owner` in the answering contract.
+    /// Sets the token balance of `owner` in the answering contract or the test
+    /// token.
     pub fn set_token_balance(&self, contract: &str, owner: &str, units: u128) {
         let mut slot = [0u8; 32];
         slot[12..].copy_from_slice(&address_bytes(owner));
