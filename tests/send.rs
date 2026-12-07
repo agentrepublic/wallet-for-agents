@@ -2166,3 +2166,59 @@ fn line_and_paragraph_separators_of_a_node_are_printed_as_escapes() {
     );
     assert!(!call.stdout.contains(['\u{2028}', '\u{2029}']));
 }
+
+#[test]
+fn fee_of_a_payment_holds_the_l1_fee_and_the_operator_fee_of_its_receipt() {
+    let anvil = Anvil::start(CHAIN, &[]);
+    let wallet = Wallet::new("operator-fee");
+    anvil.set_balance(&wallet.address, ETHER);
+    // The receipts gain the fields of OP Stack: an L1 fee of 7 000 wei and
+    // an operator fee of scalar 2 500 000 and constant 300; with
+    // `daFootprintGasScalar` as after the Jovian upgrade when `jovian` is
+    // set.
+    let jovian = Arc::new(AtomicBool::new(false));
+    let node = anvil.url.clone();
+    let stub = {
+        let jovian = Arc::clone(&jovian);
+        proxy(&anvil.url, move |request| {
+            if request.method != "eth_getTransactionReceipt" {
+                return None;
+            }
+            let Reply::Result(mut receipt) = forward(&node, request) else {
+                return None;
+            };
+            if receipt.is_object() {
+                receipt["l1Fee"] = json!("0x1b58");
+                receipt["operatorFeeScalar"] = json!("0x2625a0");
+                receipt["operatorFeeConstant"] = json!("0x12c");
+                if jovian.load(Ordering::SeqCst) {
+                    receipt["operatorFeeScalar"] = json!("0x3");
+                    receipt["daFootprintGasScalar"] = json!("0x190");
+                }
+            }
+            Some(Reply::Result(receipt))
+        })
+    };
+    for (number, jovian_receipt) in [false, true].into_iter().enumerate() {
+        jovian.store(jovian_receipt, Ordering::SeqCst);
+        let amount = format!("0.00{}", number + 1);
+        let call = wallet.send(&stub.url(), &recipient(96), &amount, LONG, &[]);
+        let data = call.data();
+        assert_eq!(data["status"], "confirmed");
+        let receipt = receipt(&anvil, data["hash"].as_str().unwrap());
+        let gas = quantity(&receipt["gasUsed"]);
+        let paid = gas * quantity(&receipt["effectiveGasPrice"]);
+        // Isthmus: gas x scalar / 10^6 + constant; Jovian: gas x scalar x
+        // 100 + constant.
+        let operator = if jovian_receipt {
+            gas * 3 * 100 + 300
+        } else {
+            gas * 2_500_000 / 1_000_000 + 300
+        };
+        assert_eq!(
+            decimal(&data["fee"]["units"]),
+            paid + 7_000 + operator,
+            "jovian: {jovian_receipt}"
+        );
+    }
+}

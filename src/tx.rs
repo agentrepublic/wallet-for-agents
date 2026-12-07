@@ -169,8 +169,9 @@ impl Status {
 pub struct Receipt {
     pub block: u64,
     pub success: bool,
-    /// The fee paid: `gasUsed x effectiveGasPrice`, plus `l1Fee` where the
-    /// receipt has it (OP Stack). `None` when the receipt lacks a field.
+    /// The fee paid: `gasUsed x effectiveGasPrice`, plus, where the
+    /// receipt has them (OP Stack), `l1Fee` and the operator fee. `None`
+    /// when the receipt lacks a field.
     pub fee: Option<U256>,
 }
 
@@ -199,17 +200,46 @@ pub fn parse_receipt(hash: &str, value: &Value) -> Option<Option<Receipt>> {
     let gas_fee = quantity("gasUsed")
         .zip(quantity("effectiveGasPrice"))
         .and_then(|(gas, price)| gas.checked_mul(price));
-    let fee = match receipt.get("l1Fee") {
-        None | Some(Value::Null) => gas_fee,
-        Some(l1) => gas_fee
-            .zip(rpc::parse_quantity_u256(l1))
-            .and_then(|(gas, l1)| gas.checked_add(l1)),
+    let l1_fee = match receipt.get("l1Fee") {
+        None | Some(Value::Null) => Some(U256::ZERO),
+        Some(l1) => rpc::parse_quantity_u256(l1),
     };
+    let fee = gas_fee
+        .zip(l1_fee)
+        .and_then(|(gas, l1)| gas.checked_add(l1))
+        .zip(quantity("gasUsed").and_then(|gas| operator_fee(receipt, gas)))
+        .and_then(|(fee, operator)| fee.checked_add(operator));
     Some(Some(Receipt {
         block,
         success,
         fee,
     }))
+}
+
+/// The operator fee of OP Stack that a receipt shows, for `gas` used; zero
+/// when the receipt has neither `operatorFeeScalar` nor
+/// `operatorFeeConstant`. As op-geth charges it (`core/types/rollup_cost.go`,
+/// `NewOperatorCostFunc`): from the Jovian upgrade, the receipt of which
+/// carries `daFootprintGasScalar`, `gas x scalar x 100 + constant`; before
+/// it, `gas x scalar / 1 000 000 + constant`. `None` when one field is
+/// missing or is not a number.
+fn operator_fee(receipt: &serde_json::Map<String, Value>, gas: U256) -> Option<U256> {
+    let field = |key: &str| match receipt.get(key) {
+        None | Some(Value::Null) => Some(None),
+        Some(value) => rpc::parse_quantity_u256(value).map(Some),
+    };
+    let (scalar, constant) = match (field("operatorFeeScalar")?, field("operatorFeeConstant")?) {
+        (None, None) => return Some(U256::ZERO),
+        (Some(scalar), Some(constant)) => (scalar, constant),
+        _ => return None,
+    };
+    let scaled = gas.checked_mul(scalar)?;
+    let variable = if field("daFootprintGasScalar")?.is_some() {
+        scaled.checked_mul(U256::from(100))?
+    } else {
+        scaled / U256::from(1_000_000)
+    };
+    variable.checked_add(constant)
 }
 
 /// Looks for the receipt of `hash` on every endpoint in order; returns the
@@ -326,6 +356,68 @@ mod tests {
         let mut without = receipt(json!(hash));
         without.as_object_mut().unwrap().remove("transactionHash");
         assert_eq!(parse_receipt(&hash, &without), None);
+    }
+
+    /// A receipt of `hash` with `gasUsed` 50 000, a gas price of 1 000 wei
+    /// and the fields of `extra`.
+    fn receipt_with(hash: &str, extra: Value) -> Value {
+        let mut receipt = json!({
+            "transactionHash": hash,
+            "blockNumber": "0x10",
+            "status": "0x1",
+            "gasUsed": "0xc350",
+            "effectiveGasPrice": "0x3e8",
+            "logs": [],
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            receipt[key] = value.clone();
+        }
+        receipt
+    }
+
+    #[test]
+    fn fee_paid_on_op_stack_holds_the_l1_fee_and_the_operator_fee() {
+        let hash = format!("0x{}", "cd".repeat(32));
+        let fee = |extra: Value| {
+            parse_receipt(&hash, &receipt_with(&hash, extra))
+                .unwrap()
+                .unwrap()
+                .fee
+        };
+        // Gas alone: 50 000 x 1 000.
+        assert_eq!(fee(json!({})), Some(U256::from(50_000_000_u64)));
+        // With an L1 fee of 7 000.
+        assert_eq!(
+            fee(json!({"l1Fee": "0x1b58"})),
+            Some(U256::from(50_007_000_u64))
+        );
+        // Isthmus: 50 000 x 2 500 000 / 1 000 000 + 300 = 125 300.
+        assert_eq!(
+            fee(json!({
+                "l1Fee": "0x1b58",
+                "operatorFeeScalar": "0x2625a0",
+                "operatorFeeConstant": "0x12c",
+            })),
+            Some(U256::from(50_000_000_u64 + 7_000 + 125_300))
+        );
+        // Jovian, whose receipts carry daFootprintGasScalar:
+        // 50 000 x 3 x 100 + 300 = 15 000 300.
+        assert_eq!(
+            fee(json!({
+                "l1Fee": "0x1b58",
+                "operatorFeeScalar": "0x3",
+                "operatorFeeConstant": "0x12c",
+                "daFootprintGasScalar": "0x190",
+            })),
+            Some(U256::from(50_000_000_u64 + 7_000 + 15_000_300))
+        );
+        // One of the two operator fields alone, or a field that is not a
+        // number: the fee is not known.
+        assert_eq!(fee(json!({"operatorFeeScalar": "0x3"})), None);
+        assert_eq!(
+            fee(json!({"operatorFeeScalar": "0x3", "operatorFeeConstant": 5})),
+            None
+        );
     }
 
     #[test]
