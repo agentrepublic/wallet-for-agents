@@ -362,9 +362,12 @@ pub fn confirmations(client: &mut Client, index: usize, block: u64) -> Result<u6
 }
 
 /// The status of the first of `hashes` that has a receipt, and that hash;
-/// [`Status::Unknown`] with the first hash when none has one. For a payment
-/// of `token`, a successful receipt without its `Transfer` event is
-/// [`FailureKind::NoTransferEvent`], and a confirmed one comes with the
+/// [`Status::Unknown`] with the first hash when an endpoint answered
+/// `null` for every one of them. When no endpoint gave a usable answer
+/// for one of `hashes` and none has a receipt, the status is not known:
+/// that hash may be the one in a block, so the error is returned. For a
+/// payment of `token`, a successful receipt without its `Transfer` event
+/// is [`FailureKind::NoTransferEvent`], and a confirmed one comes with the
 /// amount its `Transfer` events moved. An answer `null` from one endpoint
 /// is not final: the next one is asked. The confirmations are counted on
 /// the endpoint that showed the receipt.
@@ -373,7 +376,6 @@ pub fn status_of_any(
     hashes: &[String],
     token: Option<&TokenPayment>,
 ) -> Result<(Status, String, Option<U256>), RpcError> {
-    let mut answered = false;
     let mut last_error = None;
     for hash in hashes {
         match find_receipt(client, hash, token) {
@@ -398,16 +400,16 @@ pub fn status_of_any(
                 };
                 return Ok((status, hash.clone(), moved));
             }
-            Ok(None) => answered = true,
+            Ok(None) => {}
             Err(RpcError::Unavailable { tried }) => {
                 last_error = Some(RpcError::Unavailable { tried });
             }
             Err(error) => return Err(error),
         }
     }
-    match (answered, last_error) {
-        (false, Some(error)) => Err(error),
-        _ => Ok((
+    match last_error {
+        Some(error) => Err(error),
+        None => Ok((
             Status::Unknown,
             hashes.first().cloned().unwrap_or_default(),
             None,

@@ -486,6 +486,58 @@ fn replacement_after_the_base_fee_rose_pays_once() {
 }
 
 #[test]
+fn tx_of_a_replaced_payment_is_unavailable_while_the_replacement_gets_no_answer() {
+    let anvil = Anvil::start(CHAIN, &["--no-mining"]);
+    let wallet = Wallet::new("replacement-unanswered");
+    anvil.set_balance(&wallet.address, ETHER);
+    let to = recipient(40);
+
+    let first = wallet.send(&anvil.url, &to, "0.001", SHORT, &[]);
+    let first_hash = first.data()["hash"].as_str().unwrap().to_owned();
+    mine_with_base_fee(&anvil, 100 * GWEI);
+    let second = wallet.send(&anvil.url, &to, "0.001", SHORT, &[]);
+    let second_hash = second.data()["hash"].as_str().unwrap().to_owned();
+    assert_ne!(first_hash, second_hash);
+    anvil.mine();
+    assert!(receipt(&anvil, &first_hash).is_null());
+    assert_eq!(receipt(&anvil, &second_hash)["status"], "0x1");
+
+    // The endpoint answers null for the first hash and is rate limited on
+    // the replacement, which is the one in a block.
+    let asked = second_hash.clone();
+    let limited = proxy(&anvil.url, move |request| {
+        let receipt_of_replacement = request.method == "eth_getTransactionReceipt"
+            && request.params[0]
+                .as_str()
+                .is_some_and(|hash| hash.eq_ignore_ascii_case(&asked));
+        receipt_of_replacement.then(|| Reply::Http(429, "rate limited".to_owned(), Vec::new()))
+    });
+    let tx = |hash: &str, extra: &[&str]| {
+        let mut process = command(["tx", hash, "--chain", "31337", "--rpc", &limited.url()]);
+        process.args(extra).arg("--home").arg(&wallet.home);
+        run_command(&mut process)
+    };
+    for (hash, extra) in [
+        (&second_hash, &[][..]),
+        (&first_hash, &[]),
+        (&first_hash, &["--wait", "--timeout", "2"]),
+    ] {
+        let call = tx(hash, extra);
+        assert_eq!(call.error()["code"], "RPC_UNAVAILABLE", "{extra:?}");
+        assert_eq!(call.error()["retryable"], true);
+    }
+
+    // Control: with an answer for the replacement, the record is confirmed.
+    let call = run_command(
+        command(["tx", &first_hash, "--chain", "31337", "--rpc", &anvil.url])
+            .arg("--home")
+            .arg(&wallet.home),
+    );
+    assert_eq!(call.data()["status"], "confirmed");
+    assert_eq!(call.data()["hash"], second_hash.as_str());
+}
+
+#[test]
 fn original_included_after_its_replacement_is_confirmed_with_the_first_hash() {
     let anvil = Anvil::start(CHAIN, &["--no-mining"]);
     let wallet = Wallet::new("original-included");
