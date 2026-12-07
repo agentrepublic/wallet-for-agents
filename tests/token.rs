@@ -7,12 +7,12 @@
 
 mod common;
 
-use std::fs;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::node::{self, Anvil, L1_FEE_UPPER_BOUND, OPERATOR_FEE, mode, word};
-use common::stub::{Reply, Request, Stub};
+use common::stub::{Reply, Request, Stub, closed_url};
 use common::{Call, Scratch, command, new_wallet, run_command};
 use serde_json::{Value, json};
 
@@ -837,6 +837,78 @@ fn recipient_that_is_the_token_contract_is_forbidden() {
     // The contract of another token is an ordinary recipient.
     let call = wallet.send(&stub.url(), ETHEREUM_USDT, "1", LONG, &["--token", "USDC"]);
     assert_eq!(call.data()["status"], "confirmed");
+}
+
+// A token given by an address that the table does not know: the lock and
+// the log come before its contract is read.
+
+/// A contract outside the table of every chain.
+const OTHER_TOKEN: &str = "0x1000000000000000000000000000000000000077";
+
+/// Chain 1 without mining, the test token at `OTHER_TOKEN` with 6
+/// decimals, and coins and tokens for the wallet.
+fn other_token_node(wallet: &Wallet) -> Anvil {
+    let anvil = Anvil::start(1, &["--no-mining"]);
+    anvil.install_test_token(OTHER_TOKEN, 6, "TUSD", 0);
+    anvil.set_balance(&wallet.address, ETHER);
+    anvil.set_token_balance(OTHER_TOKEN, &wallet.address, 5 * DOLLAR);
+    anvil
+}
+
+#[test]
+fn token_given_by_address_waits_for_a_held_lock_without_the_network() {
+    let wallet = Wallet::new("other-token-busy", "ethereum", 1);
+    fs::create_dir_all(wallet.home.join("sends")).unwrap();
+    let lock = File::create(wallet.log().with_extension("lock")).unwrap();
+    lock.lock().unwrap();
+    for amount in ["1.5", "all"] {
+        let started = Instant::now();
+        let extra = ["--token", OTHER_TOKEN];
+        let call = wallet.send(&closed_url(), &recipient(40), amount, 2, &extra);
+        assert_eq!(call.error()["code"], "BUSY", "{amount}");
+        assert!(started.elapsed() >= Duration::from_secs(2), "{amount}");
+        assert_eq!(call.error()["retryable"], true);
+    }
+    lock.unlock().unwrap();
+}
+
+#[test]
+fn repeat_of_a_token_payment_given_by_address_reports_its_hash_with_the_network_down() {
+    let wallet = Wallet::new("other-token-down", "ethereum", 1);
+    let anvil = other_token_node(&wallet);
+    let extra = ["--token", OTHER_TOKEN];
+    let to = recipient(41);
+    let first = wallet.send(&anvil.url, &to, "all", SHORT, &extra);
+    assert_eq!(first.data()["status"], "unknown");
+    let hash = first.data()["hash"].clone();
+
+    let call = wallet.send(&closed_url(), &to, "all", SHORT, &extra);
+    assert_eq!(call.error()["code"], "RPC_UNAVAILABLE");
+    assert_eq!(call.error()["details"]["hash"], hash);
+    // Control: a payment with other parameters has no hash to report.
+    let call = wallet.send(&closed_url(), &recipient(42), "all", SHORT, &extra);
+    assert_eq!(call.error()["code"], "RPC_UNAVAILABLE");
+    assert_eq!(call.error()["details"].get("hash"), None);
+}
+
+#[test]
+fn log_and_recipient_of_a_token_given_by_address_are_checked_without_the_network() {
+    let wallet = Wallet::new("other-token-local", "ethereum", 1);
+    let extra = ["--token", OTHER_TOKEN];
+    let zero = format!("0x{}", "0".repeat(40));
+    for amount in ["1.5", "all"] {
+        for to in [zero.as_str(), OTHER_TOKEN] {
+            let call = wallet.send(&closed_url(), to, amount, SHORT, &extra);
+            assert_eq!(call.error()["code"], "FORBIDDEN_RECIPIENT", "{amount} {to}");
+        }
+    }
+    assert!(wallet.lines().is_empty());
+
+    fs::write(wallet.log(), "not a line\n").unwrap();
+    for amount in ["1.5", "all"] {
+        let call = wallet.send(&closed_url(), &recipient(43), amount, SHORT, &extra);
+        assert_eq!(call.error()["code"], "LOG_UNREADABLE", "{amount}");
+    }
 }
 
 #[test]
