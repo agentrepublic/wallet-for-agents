@@ -154,6 +154,9 @@ impl Line {
                 let text = |key: &str| object.get(key).and_then(Value::as_str);
                 let to = text("to")?.parse::<Address>().ok()?;
                 let asset = text("asset")?.to_owned();
+                if asset != NATIVE && asset.parse::<Address>().is_err() {
+                    return None;
+                }
                 let amount = text("amount")?.to_owned();
                 if amount != "all" && !is_units(&amount) {
                     return None;
@@ -283,6 +286,31 @@ impl Record {
 
     pub fn has_hash(&self, hash: &str) -> bool {
         self.hashes().any(|known| known == hash)
+    }
+
+    /// The token contract of the payment; `None` for the native coin.
+    pub fn token_contract(&self) -> Option<Address> {
+        token_contract(&self.asset)
+    }
+
+    /// The units of the transaction with `hash`, or of the last one.
+    pub fn units_of(&self, hash: &str) -> U256 {
+        self.signatures
+            .iter()
+            .find(|signature| signature.hash == hash)
+            .unwrap_or_else(|| self.last())
+            .transaction
+            .units
+    }
+}
+
+/// The token contract that the `asset` of a log names; `None` for the
+/// native coin.
+pub fn token_contract(asset: &str) -> Option<Address> {
+    if asset == NATIVE {
+        None
+    } else {
+        asset.parse().ok()
     }
 }
 
@@ -546,11 +574,10 @@ impl Log {
     }
 }
 
-/// The hashes of the record that holds `hash` in a log of sends of chain
-/// `chain_id` under `home`, in the order they were signed. Reads only: a
-/// torn last line is left out, not cut; a log that cannot be read is
-/// skipped.
-pub fn record_hashes(home: &Path, chain_id: u64, hash: &str) -> Option<Vec<String>> {
+/// The record that holds `hash` in a log of sends of chain `chain_id`
+/// under `home`, with the wallet address of its log. Reads only: a torn
+/// last line is left out, not cut; a log that cannot be read is skipped.
+pub fn find_record(home: &Path, chain_id: u64, hash: &str) -> Option<(Address, Record)> {
     let prefix = format!("{chain_id}-0x");
     let entries = fs::read_dir(home.join(DIR)).ok()?;
     for entry in entries.flatten() {
@@ -558,14 +585,18 @@ pub fn record_hashes(home: &Path, chain_id: u64, hash: &str) -> Option<Vec<Strin
         let Some(name) = name.to_str() else {
             continue;
         };
-        if !name.starts_with(&prefix) || !name.ends_with(".jsonl") {
+        let Some(owner) = name
+            .strip_prefix(&prefix)
+            .and_then(|rest| rest.strip_suffix(".jsonl"))
+            .and_then(|digits| format!("0x{digits}").parse::<Address>().ok())
+        else {
             continue;
-        }
+        };
         let Ok(log) = Log::read(&entry.path()) else {
             continue;
         };
         if let Some(record) = log.record_with_hash(hash) {
-            return Some(record.hashes().map(str::to_owned).collect());
+            return Some((owner, record.clone()));
         }
     }
     None

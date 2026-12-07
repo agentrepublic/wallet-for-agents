@@ -131,13 +131,37 @@ pub fn round_up_to_two_digits(value: U256) -> U256 {
     rounded.saturating_mul(unit)
 }
 
+/// Why a transaction in a block did not pay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailureKind {
+    /// The execution reverted.
+    Reverted,
+    /// The execution succeeded, but the token contract logged no
+    /// `Transfer` from the wallet to the recipient.
+    NoTransferEvent,
+}
+
+impl FailureKind {
+    /// The value of `failure` in a response.
+    pub const fn name(self) -> &'static str {
+        match self {
+            FailureKind::Reverted => "reverted",
+            FailureKind::NoTransferEvent => "no_transfer_event",
+        }
+    }
+}
+
 /// The status of a transaction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Status {
     /// A receipt shows a successful execution.
     Confirmed { block: u64, confirmations: u64 },
-    /// A receipt shows a reverted execution.
-    Failed { block: u64, confirmations: u64 },
+    /// A receipt shows that nothing was paid.
+    Failed {
+        block: u64,
+        confirmations: u64,
+        failure: FailureKind,
+    },
     /// No endpoint showed a receipt.
     Unknown,
 }
@@ -153,9 +177,10 @@ impl Status {
             Status::Failed {
                 block,
                 confirmations,
+                failure,
             } => json!({
                 "status": "failed",
-                "failure": "reverted",
+                "failure": failure.name(),
                 "confirmations": confirmations,
                 "block": block,
             }),
@@ -164,21 +189,60 @@ impl Status {
     }
 }
 
+/// `Transfer(address,address,uint256)`: the first topic of the event.
+pub const TRANSFER_TOPIC: [u8; 32] = [
+    0xdd, 0xf2, 0x52, 0xad, 0x1b, 0xe2, 0xc8, 0x9b, 0x69, 0xc2, 0xb0, 0x68, 0xfc, 0x37, 0x8d, 0xaa,
+    0x95, 0x2b, 0xa7, 0xf1, 0x63, 0xc4, 0xa1, 0x16, 0x28, 0xf5, 0x5a, 0x4d, 0xf5, 0x23, 0xb3, 0xef,
+];
+
+/// A payment of a token: the `Transfer` event that shows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TokenPayment {
+    pub contract: Address,
+    pub from: Address,
+    pub to: Address,
+}
+
 /// What a receipt says about a transaction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Receipt {
     pub block: u64,
+    /// Whether the execution succeeded (`status` 1).
     pub success: bool,
     /// The fee paid: `gasUsed x effectiveGasPrice`, plus, where the
     /// receipt has them (OP Stack), `l1Fee` and the operator fee. `None`
     /// when the receipt lacks a field.
     pub fee: Option<U256>,
+    /// For a token payment, the sum of the `Transfer` events of its
+    /// contract from the wallet to the recipient; `None` when there is no
+    /// such event, and for a payment of the native coin.
+    pub transferred: Option<U256>,
+}
+
+impl Receipt {
+    /// Why nothing was paid, or `None` when the payment went through. A
+    /// token payment needs its `Transfer` event besides a successful
+    /// execution.
+    pub fn failure(&self, token: Option<&TokenPayment>) -> Option<FailureKind> {
+        if !self.success {
+            Some(FailureKind::Reverted)
+        } else if token.is_some() && self.transferred.is_none() {
+            Some(FailureKind::NoTransferEvent)
+        } else {
+            None
+        }
+    }
 }
 
 /// Parses an answer to `eth_getTransactionReceipt` for `hash`: `Some(None)`
 /// for `null`, `None` when the answer is not usable. A receipt is usable
-/// only when its `transactionHash` is `hash`, in upper or lower case.
-pub fn parse_receipt(hash: &str, value: &Value) -> Option<Option<Receipt>> {
+/// only when its `transactionHash` is `hash`, in upper or lower case. For a
+/// payment of `token`, it is usable only when its logs can be read.
+pub fn parse_receipt(
+    hash: &str,
+    value: &Value,
+    token: Option<&TokenPayment>,
+) -> Option<Option<Receipt>> {
     if value.is_null() {
         return Some(None);
     }
@@ -209,10 +273,15 @@ pub fn parse_receipt(hash: &str, value: &Value) -> Option<Option<Receipt>> {
         .and_then(|(gas, l1)| gas.checked_add(l1))
         .zip(quantity("gasUsed").and_then(|gas| operator_fee(receipt, gas)))
         .and_then(|(fee, operator)| fee.checked_add(operator));
+    let transferred = match token {
+        Some(token) => transferred(receipt.get("logs")?, token)?,
+        None => None,
+    };
     Some(Some(Receipt {
         block,
         success,
         fee,
+        transferred,
     }))
 }
 
@@ -242,12 +311,45 @@ fn operator_fee(receipt: &serde_json::Map<String, Value>, gas: U256) -> Option<U
     variable.checked_add(constant)
 }
 
-/// Looks for the receipt of `hash` on every endpoint in order; returns the
-/// endpoint that showed it. An answer `null` from one endpoint is not
-/// final: the next one is asked.
-pub fn find_receipt(client: &mut Client, hash: &str) -> Result<Option<(usize, Receipt)>, RpcError> {
+/// The sum of the `Transfer` events of `token.contract` from `token.from`
+/// to `token.to` in the logs of a receipt: `Some(None)` when there is none,
+/// `None` when the logs cannot be read.
+fn transferred(logs: &Value, token: &TokenPayment) -> Option<Option<U256>> {
+    let mut sum: Option<U256> = None;
+    for log in logs.as_array()? {
+        let log = log.as_object()?;
+        let contract: Address = log.get("address")?.as_str()?.parse().ok()?;
+        let topics = log
+            .get("topics")?
+            .as_array()?
+            .iter()
+            .map(|topic| rpc::parse_data(topic).filter(|bytes| bytes.len() == 32))
+            .collect::<Option<Vec<Vec<u8>>>>()?;
+        let data = rpc::parse_data(log.get("data")?)?;
+        let is_transfer = topics.len() == 3 && topics[0] == TRANSFER_TOPIC && data.len() == 32;
+        if !is_transfer || contract != token.contract {
+            continue;
+        }
+        let from = Address::from_slice(&topics[1][12..]);
+        let to = Address::from_slice(&topics[2][12..]);
+        if from == token.from && to == token.to {
+            let amount = U256::from_be_slice(&data);
+            sum = Some(sum.unwrap_or(U256::ZERO).checked_add(amount)?);
+        }
+    }
+    Some(sum)
+}
+
+/// Looks for the receipt of `hash`, a payment of `token` when given, on
+/// every endpoint in order; returns the endpoint that showed it. An answer
+/// `null` from one endpoint is not final: the next one is asked.
+pub fn find_receipt(
+    client: &mut Client,
+    hash: &str,
+    token: Option<&TokenPayment>,
+) -> Result<Option<(usize, Receipt)>, RpcError> {
     client.search("eth_getTransactionReceipt", json!([hash]), |value| {
-        parse_receipt(hash, value)
+        parse_receipt(hash, value, token)
     })
 }
 
@@ -259,26 +361,32 @@ pub fn confirmations(client: &mut Client, index: usize, block: u64) -> Result<u6
 }
 
 /// The status of the first of `hashes` that has a receipt, and that hash;
-/// [`Status::Unknown`] with the first hash when none has one. An answer
-/// `null` from one endpoint is not final: the next one is asked. The
-/// confirmations are counted on the endpoint that showed the receipt.
-pub fn status_of_any(client: &mut Client, hashes: &[String]) -> Result<(Status, String), RpcError> {
+/// [`Status::Unknown`] with the first hash when none has one. For a payment
+/// of `token`, a successful receipt without its `Transfer` event is
+/// [`FailureKind::NoTransferEvent`]. An answer `null` from one endpoint is
+/// not final: the next one is asked. The confirmations are counted on the
+/// endpoint that showed the receipt.
+pub fn status_of_any(
+    client: &mut Client,
+    hashes: &[String],
+    token: Option<&TokenPayment>,
+) -> Result<(Status, String), RpcError> {
     let mut answered = false;
     let mut last_error = None;
     for hash in hashes {
-        match find_receipt(client, hash) {
+        match find_receipt(client, hash, token) {
             Ok(Some((index, receipt))) => {
                 let confirmations = confirmations(client, index, receipt.block)?;
-                let status = if receipt.success {
-                    Status::Confirmed {
+                let status = match receipt.failure(token) {
+                    None => Status::Confirmed {
                         block: receipt.block,
                         confirmations,
-                    }
-                } else {
-                    Status::Failed {
+                    },
+                    Some(failure) => Status::Failed {
                         block: receipt.block,
                         confirmations,
-                    }
+                        failure,
+                    },
                 };
                 return Ok((status, hash.clone()));
             }
@@ -299,7 +407,7 @@ pub fn status_of_any(client: &mut Client, hashes: &[String]) -> Result<(Status, 
 /// `null` from one endpoint is not final: the next one is asked. The
 /// confirmations are counted on the endpoint that showed the receipt.
 pub fn status(client: &mut Client, hash: &str) -> Result<Status, RpcError> {
-    status_of_any(client, &[hash.to_owned()]).map(|(status, _)| status)
+    status_of_any(client, &[hash.to_owned()], None).map(|(status, _)| status)
 }
 
 #[cfg(test)]
@@ -332,30 +440,40 @@ mod tests {
             block: 16,
             success: true,
             fee: Some(U256::from(21_000_000_000_000_u64)),
+            transferred: None,
         };
         assert_eq!(
-            parse_receipt(&hash, &receipt(json!(hash))),
+            parse_receipt(&hash, &receipt(json!(hash)), None),
             Some(Some(expected.clone()))
         );
         assert_eq!(
             parse_receipt(
                 &hash,
-                &receipt(json!(hash.to_uppercase().replace("0X", "0x")))
+                &receipt(json!(hash.to_uppercase().replace("0X", "0x"))),
+                None
             ),
             Some(Some(expected))
         );
-        assert_eq!(parse_receipt(&hash, &Value::Null), Some(None));
+        assert_eq!(parse_receipt(&hash, &Value::Null, None), Some(None));
         let other = format!("0x{}", "11".repeat(32));
         for unusable in [json!(other), json!(null), json!(7), json!("")] {
             assert_eq!(
-                parse_receipt(&hash, &receipt(unusable.clone())),
+                parse_receipt(&hash, &receipt(unusable.clone()), None),
                 None,
                 "{unusable}"
             );
         }
         let mut without = receipt(json!(hash));
         without.as_object_mut().unwrap().remove("transactionHash");
-        assert_eq!(parse_receipt(&hash, &without), None);
+        assert_eq!(parse_receipt(&hash, &without, None), None);
+    }
+
+    #[test]
+    fn transfer_topic_is_the_hash_of_the_event_signature() {
+        assert_eq!(
+            TRANSFER_TOPIC,
+            keccak256("Transfer(address,address,uint256)").0
+        );
     }
 
     /// A receipt of `hash` with `gasUsed` 50 000, a gas price of 1 000 wei
@@ -379,7 +497,7 @@ mod tests {
     fn fee_paid_on_op_stack_holds_the_l1_fee_and_the_operator_fee() {
         let hash = format!("0x{}", "cd".repeat(32));
         let fee = |extra: Value| {
-            parse_receipt(&hash, &receipt_with(&hash, extra))
+            parse_receipt(&hash, &receipt_with(&hash, extra), None)
                 .unwrap()
                 .unwrap()
                 .fee
@@ -418,6 +536,71 @@ mod tests {
             fee(json!({"operatorFeeScalar": "0x3", "operatorFeeConstant": 5})),
             None
         );
+    }
+
+    #[test]
+    fn token_payment_counts_only_transfers_of_its_contract_to_its_recipient() {
+        let hash = format!("0x{}", "ef".repeat(32));
+        let contract: Address = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
+            .parse()
+            .unwrap();
+        let other: Address = "0xdAC17F958D2ee523a2206206994597C13D831ec7"
+            .parse()
+            .unwrap();
+        let wallet = Address::repeat_byte(0x11);
+        let recipient = Address::repeat_byte(0x22);
+        let token = TokenPayment {
+            contract,
+            from: wallet,
+            to: recipient,
+        };
+        let topic = |address: Address| format!("0x{:0>64}", alloy_primitives::hex::encode(address));
+        let transfer = |contract: Address, from: Address, to: Address, amount: u64| {
+            json!({
+                "address": contract.to_checksum(None),
+                "topics": [
+                    format!("0x{}", alloy_primitives::hex::encode(TRANSFER_TOPIC)),
+                    topic(from),
+                    topic(to),
+                ],
+                "data": format!("0x{amount:064x}"),
+            })
+        };
+        let parse = |logs: Value| {
+            parse_receipt(
+                &hash,
+                &receipt_with(&hash, json!({"logs": logs})),
+                Some(&token),
+            )
+        };
+        let paid = |logs: Value| parse(logs).unwrap().unwrap().transferred;
+        assert_eq!(
+            paid(json!([transfer(contract, wallet, recipient, 5)])),
+            Some(U256::from(5))
+        );
+        // Two events add up; events of another contract, sender or
+        // recipient do not count.
+        assert_eq!(
+            paid(json!([
+                transfer(contract, wallet, recipient, 5),
+                transfer(other, wallet, recipient, 100),
+                transfer(contract, recipient, wallet, 100),
+                transfer(contract, wallet, other, 100),
+                transfer(contract, wallet, recipient, 2),
+            ])),
+            Some(U256::from(7))
+        );
+        assert_eq!(paid(json!([transfer(other, wallet, recipient, 5)])), None);
+        assert_eq!(paid(json!([])), None);
+        let receipt = parse(json!([])).unwrap().unwrap();
+        assert_eq!(
+            receipt.failure(Some(&token)),
+            Some(FailureKind::NoTransferEvent)
+        );
+        assert_eq!(receipt.failure(None), None);
+        // Logs that cannot be read leave the receipt unusable.
+        assert_eq!(parse(json!("none")), None);
+        assert_eq!(parse(json!([{"address": "0x12"}])), None);
     }
 
     #[test]

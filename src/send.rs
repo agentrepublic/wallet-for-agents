@@ -1,4 +1,5 @@
-//! `send`: one payment of the native coin, guarded by the log of sends.
+//! `send`: one payment of the native coin or of a token, guarded by the
+//! log of sends.
 //!
 //! The order of a call: lock, reconciliation of the log with the chain,
 //! checks and the fee, signature, `signed` written to the log and flushed,
@@ -12,17 +13,17 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use alloy_consensus::{SignableTransaction, TxEip1559};
-use alloy_primitives::{Address, TxKind, U256};
+use alloy_primitives::{Address, Bytes, TxKind, U256};
 use serde_json::{Value, json};
 
 use crate::chains::{Chain, FeeModel, GAS_PRICE_ORACLE, Network};
-use crate::cli;
-use crate::erc20::Asset;
+use crate::cli::{self, TokenChoice};
+use crate::erc20::{self, Asset};
 use crate::keys::{self, WalletSigner};
 use crate::output::{self, ErrorCode, Failure, Response, Warning, WarningCode};
 use crate::rpc::{self, Broadcast, RpcError, Tried};
 use crate::sends::{self, Event, Line, Log, LogError, NATIVE, Outcome, Paths, Record, Transaction};
-use crate::tx::{self, L1_FEE_UPPER_BOUND, OPERATOR_FEE, Receipt};
+use crate::tx::{self, FailureKind, L1_FEE_UPPER_BOUND, OPERATOR_FEE, Receipt, TokenPayment};
 
 const PROGRAM: &str = "wallet-for-agents";
 
@@ -41,6 +42,22 @@ pub const DISPLACEMENT_WINDOW_SECS: u64 = 24 * 60 * 60;
 /// of the node is a reason to replace it.
 pub const TIP_REPLACEMENT_AGE_SECS: u64 = 60;
 
+/// The word of `--amount` and of the log for the whole balance.
+pub const ALL: &str = "all";
+
+/// The amount of a call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Amount {
+    /// Minimal units of the asset.
+    Units(U256),
+    /// A number in units of the asset, such as `1.5`, parsed with the
+    /// decimals that the token contract names.
+    Number(String),
+    /// The whole balance: of a token; of the native coin, minus the fee
+    /// reserve.
+    All,
+}
+
 /// One call of `send`. Its `Debug` form leaves out the key variable.
 pub struct Request {
     pub network: Network,
@@ -52,11 +69,15 @@ pub struct Request {
     /// The value of the key variable, when it is set.
     pub env_key: Option<OsString>,
     pub to: Address,
-    /// The amount in wei.
-    pub units: U256,
+    /// The asset: the native coin without `--token`.
+    pub token: TokenChoice,
+    pub amount: Amount,
     pub dry_run: bool,
     /// The hash of `--confirm duplicate:<hash>`, in lower case.
     pub confirm_duplicate: Option<String>,
+    /// `--confirm leave-tokens`: all of the native coin may go while
+    /// known tokens are left.
+    pub confirm_leave_tokens: bool,
     pub deadline: Instant,
 }
 
@@ -69,9 +90,11 @@ impl std::fmt::Debug for Request {
             .field("home", &self.home)
             .field("env_key", &self.env_key.as_ref().map(|_| "set"))
             .field("to", &self.to)
-            .field("units", &self.units)
+            .field("token", &self.token)
+            .field("amount", &self.amount)
             .field("dry_run", &self.dry_run)
             .field("confirm_duplicate", &self.confirm_duplicate)
+            .field("confirm_leave_tokens", &self.confirm_leave_tokens)
             .field("deadline", &self.deadline)
             .finish()
     }
@@ -85,15 +108,22 @@ pub fn send(request: &Request) -> Response {
     };
     let owner = signer.address();
     let chain = request.network.chain;
+    let mut client = request.network.client(request.deadline);
+    let (asset, want) = match payment(request, &mut client) {
+        Ok(payment) => payment,
+        Err(failure) => return Response::failure(failure),
+    };
     let mut call = Call {
         request,
         paths: Paths::new(&request.home, chain.id, owner),
         signer,
         owner,
         chain,
+        asset,
+        want,
         log: Log::default(),
         writer: None,
-        client: request.network.client(request.deadline),
+        client,
         warnings: Vec::new(),
         hash: None,
         latest: None,
@@ -116,6 +146,30 @@ pub fn send(request: &Request) -> Response {
     warnings.append(&mut response.warnings);
     response.warnings = warnings;
     response
+}
+
+/// The asset and the amount of a request. A token given by an address
+/// that the table does not know is read from its contract, and the amount
+/// is parsed with its decimals.
+fn payment(request: &Request, client: &mut rpc::Client) -> Result<(Asset, Want), Failure> {
+    let chain = &request.network.chain;
+    let asset = cli::resolve(chain, client, &request.token)?;
+    let want = match &request.amount {
+        Amount::All => Want::All,
+        Amount::Units(units) => Want::Units(*units),
+        Amount::Number(text) => Want::Units(
+            cli::parse_amount(text, asset.decimals())
+                .ok_or_else(|| cli::invalid_amount("--amount", asset.decimals()))?,
+        ),
+    };
+    Ok((asset, want))
+}
+
+/// What a payment asks for once its asset is known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Want {
+    Units(U256),
+    All,
 }
 
 /// The fees of a transaction: `max_fee = 2 x base fee + tip` and the tip
@@ -178,9 +232,25 @@ struct Quote {
     index: usize,
     base_fee: u128,
     node_tip: u128,
+    /// The balance of the native coin.
     balance: U256,
+    /// The balance of the token of a new token payment.
+    token_balance: Option<U256>,
+    /// The units the transaction pays; for all of the native coin, the
+    /// balance minus the reserve, or zero when the reserve takes it all.
+    units: U256,
     transaction: TxEip1559,
     reserve: U256,
+    /// The known tokens of the chain that the wallet holds, when asked.
+    tokens_left: Vec<(Asset, U256)>,
+}
+
+/// What the tokens of a transaction are: a number of units, or the whole
+/// balance of the asset.
+#[derive(Clone, Copy)]
+enum Pay {
+    Units(U256),
+    All,
 }
 
 /// Why an endpoint gave no quote.
@@ -197,6 +267,8 @@ struct Call<'a> {
     signer: WalletSigner,
     owner: Address,
     chain: Chain,
+    asset: Asset,
+    want: Want,
     log: Log,
     writer: Option<sends::Writer>,
     client: rpc::Client,
@@ -212,8 +284,35 @@ struct Call<'a> {
 }
 
 impl Call<'_> {
+    /// The requested amount as the log keeps it.
     fn amount(&self) -> String {
-        self.request.units.to_string()
+        match self.want {
+            Want::Units(units) => units.to_string(),
+            Want::All => ALL.to_owned(),
+        }
+    }
+
+    /// The asset as the log keeps it.
+    fn asset_key(&self) -> String {
+        match self.contract() {
+            None => NATIVE.to_owned(),
+            Some(contract) => contract.to_checksum(None),
+        }
+    }
+
+    /// The token contract of this payment.
+    fn contract(&self) -> Option<Address> {
+        match &self.asset {
+            Asset::Native { .. } => None,
+            Asset::Token { contract, .. } => Some(*contract),
+        }
+    }
+
+    fn pay(&self) -> Pay {
+        match self.want {
+            Want::Units(units) => Pay::Units(units),
+            Want::All => Pay::All,
+        }
     }
 
     fn native(&self) -> Asset {
@@ -222,6 +321,58 @@ impl Call<'_> {
 
     fn symbol(&self) -> &'static str {
         self.chain.native_symbol.unwrap_or("of the native coin")
+    }
+
+    /// The name of `asset` after an amount in a message.
+    fn name_of(&self, asset: &Asset) -> String {
+        match asset {
+            Asset::Native { .. } => self.symbol().to_owned(),
+            Asset::Token {
+                symbol: Some(symbol),
+                ..
+            } => symbol.clone(),
+            Asset::Token { contract, .. } => {
+                format!("of the token {}", contract.to_checksum(None))
+            }
+        }
+    }
+
+    /// The asset of `record`, when its decimals are known: the native
+    /// coin, a token of the table, or the token of this call.
+    fn asset_of(&self, record: &Record) -> Option<Asset> {
+        match record.token_contract() {
+            None => Some(self.native()),
+            Some(contract) => match self.chain.token_by_contract(&contract.to_checksum(None)) {
+                Some(token) => Some(Asset::known(token)),
+                None => (self.contract() == Some(contract)).then(|| self.asset.clone()),
+            },
+        }
+    }
+
+    /// `units` of the asset of `record` in words.
+    fn sent_text(&self, record: &Record, units: U256) -> String {
+        match (self.asset_of(record), record.token_contract()) {
+            (Some(asset), _) => format!(
+                "{} {}",
+                output::format_units(units, asset.decimals()),
+                self.name_of(&asset)
+            ),
+            (None, Some(contract)) => format!(
+                "{units} minimal units of the token {}",
+                contract.to_checksum(None)
+            ),
+            (None, None) => units.to_string(),
+        }
+    }
+
+    /// The token payment of record `id`, which needs its `Transfer` event.
+    fn payment_of(&self, id: u64) -> Option<TokenPayment> {
+        let record = self.log.record(id)?;
+        record.token_contract().map(|contract| TokenPayment {
+            contract,
+            from: self.owner,
+            to: record.to,
+        })
     }
 
     fn run(&mut self) -> Result<Response, Failure> {
@@ -238,8 +389,9 @@ impl Call<'_> {
             return self.unresolved(nonce);
         }
         let amount = self.amount();
+        let asset = self.asset_key();
         match self.log.live().cloned() {
-            Some(live) if live.same_payment(self.request.to, NATIVE, &amount) => self.resume(&live),
+            Some(live) if live.same_payment(self.request.to, &asset, &amount) => self.resume(&live),
             Some(live) => Err(self.pending_failure(&live)),
             None => self.new_record(),
         }
@@ -249,10 +401,11 @@ impl Call<'_> {
     /// failure: a call that found it has a hash to report.
     fn note_live_hash(&mut self) {
         let amount = self.amount();
+        let asset = self.asset_key();
         self.hash = self
             .log
             .live()
-            .filter(|live| live.same_payment(self.request.to, NATIVE, &amount))
+            .filter(|live| live.same_payment(self.request.to, &asset, &amount))
             .map(|live| live.last().hash.clone());
     }
 
@@ -419,11 +572,12 @@ impl Call<'_> {
                 };
             let mut all_null = true;
             for (id, hash) in hashes {
+                let payment = self.payment_of(*id);
                 match self.client.call_at(
                     index,
                     "eth_getTransactionReceipt",
                     json!([hash]),
-                    |value| tx::parse_receipt(hash, value),
+                    |value| tx::parse_receipt(hash, value, payment.as_ref()),
                 ) {
                     Ok(Some(receipt)) => {
                         return Ok(Found::Receipt {
@@ -467,14 +621,13 @@ impl Call<'_> {
             })
             .map(|record| record.id)
             .collect();
-        let event = if receipt.success {
-            Event::Confirmed {
+        let event = match receipt.failure(self.payment_of(id).as_ref()) {
+            None => Event::Confirmed {
                 block: receipt.block,
-            }
-        } else {
-            Event::Failed {
+            },
+            Some(_) => Event::Failed {
                 block: receipt.block,
-            }
+            },
         };
         self.append(Line {
             time: sends::now(),
@@ -535,13 +688,9 @@ impl Call<'_> {
             Some(Outcome::Displaced) => ("displaced", record.last().hash.clone()),
             Some(Outcome::Rejected) | None => return,
         };
-        let sent = record_units(record).map_or_else(
-            || record.amount.clone(),
-            |units| output::format_units(units, crate::chains::NATIVE_DECIMALS),
-        );
+        let sent = self.sent_text(record, record.units_of(&hash));
         let message = format!(
-            "an earlier send of {sent} {} to {} with nonce {} finished: {outcome}, hash {hash}",
-            self.symbol(),
+            "an earlier send of {sent} to {} with nonce {} finished: {outcome}, hash {hash}",
             record.to.to_checksum(None),
             record.nonce,
         );
@@ -589,10 +738,11 @@ impl Call<'_> {
     fn unresolved(&mut self, nonce: u64) -> Result<Response, Failure> {
         let may_wait = self.may_displace(nonce);
         let amount = self.amount();
+        let asset = self.asset_key();
         if may_wait
             && let Some(live) = self.log.live().cloned()
             && live.nonce == nonce
-            && live.same_payment(self.request.to, NATIVE, &amount)
+            && live.same_payment(self.request.to, &asset, &amount)
         {
             if self.request.dry_run {
                 let last = live.last().transaction.clone();
@@ -637,7 +787,9 @@ impl Call<'_> {
 
     fn pending_failure(&self, live: &Record) -> Failure {
         let hash = live.last().hash.clone();
-        let sent = record_units(live).map(|units| self.native().amount(units));
+        let sent = self
+            .asset_of(live)
+            .map(|asset| asset.amount(live.last().transaction.units));
         let mut failure = Failure::new(
             ErrorCode::PreviousSendPending,
             format!(
@@ -660,33 +812,43 @@ impl Call<'_> {
     }
 
     /// Continues the live record of the same payment: sends its last
-    /// transaction again, or a replacement when the fees call for one.
+    /// transaction again, or a replacement when the fees call for one. A
+    /// replacement of all of the native coin pays the balance minus its
+    /// own reserve.
     fn resume(&mut self, live: &Record) -> Result<Response, Failure> {
         let last = live.last().clone();
-        let units = last.transaction.units;
+        let pay = match self.want {
+            Want::All if self.contract().is_none() => Pay::All,
+            Want::Units(_) | Want::All => Pay::Units(last.transaction.units),
+        };
         let mut action = "resume";
         let mut shown = last.transaction.clone();
         let mut reserve = None;
         let mut replacement = None;
-        match self.quote(live.nonce, Gas::Given(last.transaction.gas_limit), units) {
+        match self.quote(
+            live.nonce,
+            Gas::Given(last.transaction.gas_limit),
+            pay,
+            false,
+        ) {
             Ok(quote) => {
                 let age = sends::now().saturating_sub(last.time);
                 let needed = last.transaction.max_fee
                     < quote.base_fee.saturating_add(quote.node_tip)
                     || (age >= TIP_REPLACEMENT_AGE_SECS && quote.node_tip > last.transaction.tip);
                 if needed {
-                    let total = units.checked_add(quote.reserve);
-                    match total {
-                        Some(total) if quote.balance >= total => {
+                    match self.native_missing(&quote, pay) {
+                        None => {
                             action = "replace";
                             reserve = Some(quote.reserve);
-                            shown = transaction_fields(&quote.transaction, &last.transaction);
-                            replacement = Some(quote.transaction);
+                            shown = transaction_fields(
+                                &quote.transaction,
+                                &last.transaction,
+                                quote.units,
+                            );
+                            replacement = Some((quote.transaction, quote.units));
                         }
-                        _ => {
-                            let missing = units
-                                .saturating_add(quote.reserve)
-                                .saturating_sub(quote.balance);
+                        Some(missing) => {
                             self.warnings.push(Warning {
                                 code: WarningCode::ReplacementUnaffordable,
                                 message: format!(
@@ -711,16 +873,28 @@ impl Call<'_> {
         if self.request.dry_run {
             return Ok(self.dry_run_response(action, &shown, live.nonce, reserve));
         }
-        if let Some(transaction) = replacement {
-            self.sign_and_log(live.id, transaction)?;
+        if let Some((transaction, units)) = replacement {
+            self.sign_and_log(live.id, transaction, units)?;
         }
         self.broadcast_and_wait(live.id, false, true)
+    }
+
+    /// The native coin missing for the transaction of `quote`, or `None`
+    /// when the balance covers it: the units and the reserve for the native
+    /// coin, the reserve alone for a token. All of the native coin needs
+    /// at least one wei above the reserve.
+    fn native_missing(&self, quote: &Quote, pay: Pay) -> Option<U256> {
+        let needed = match (self.contract(), pay) {
+            (Some(_), _) => quote.reserve,
+            (None, Pay::Units(units)) => units.saturating_add(quote.reserve),
+            (None, Pay::All) => quote.reserve.saturating_add(U256::from(1)),
+        };
+        (quote.balance < needed).then(|| needed - quote.balance)
     }
 
     /// A new record: the checks before a signature, the fee, the signature.
     fn new_record(&mut self) -> Result<Response, Failure> {
         let to = self.request.to;
-        let units = self.request.units;
         let amount = self.amount();
         if to == Address::ZERO {
             return Err(Failure::new(
@@ -729,7 +903,15 @@ impl Call<'_> {
                 "check the recipient address",
             ));
         }
-        if let Some((record, hash)) = self.log.last_payment(to, NATIVE, &amount)
+        if self.contract() == Some(to) {
+            return Err(Failure::new(
+                ErrorCode::ForbiddenRecipient,
+                "the recipient is the contract of the token itself; tokens sent there are lost",
+                "check the recipient address",
+            ));
+        }
+        if let Want::Units(units) = self.want
+            && let Some((record, hash)) = self.log.last_payment(to, &self.asset_key(), &amount)
             && self.request.confirm_duplicate.as_deref() != Some(hash)
         {
             let time = record
@@ -741,8 +923,8 @@ impl Call<'_> {
                 ErrorCode::DuplicatePayment,
                 format!(
                     "the same payment of {} {} to {} is already done",
-                    output::format_units(units, crate::chains::NATIVE_DECIMALS),
-                    self.symbol(),
+                    output::format_units(units, self.asset.decimals()),
+                    self.name_of(&self.asset),
                     to.to_checksum(None)
                 ),
                 format!(
@@ -756,76 +938,168 @@ impl Call<'_> {
         }
         let latest = self.latest_count()?;
         let nonce = latest.max(self.log.next_nonce());
-        let quote = self.quote(nonce, Gas::Estimate, units)?;
-        let needed = units.saturating_add(quote.reserve);
-        if quote.balance < needed {
-            let code = if quote.balance < units {
-                ErrorCode::InsufficientFunds
-            } else {
-                ErrorCode::InsufficientGas
-            };
-            return Err(self.shortfall(code, needed - quote.balance, quote.reserve, quote.balance));
+        let check_tokens = self.contract().is_none()
+            && self.want == Want::All
+            && !self.request.confirm_leave_tokens;
+        let pay = self.pay();
+        let quote = self.quote(nonce, Gas::Estimate, pay, check_tokens)?;
+        self.check_funds(&quote, pay)?;
+        if !quote.tokens_left.is_empty() {
+            return Err(self.tokens_left_behind(&quote.tokens_left));
+        }
+        if to == self.owner {
+            self.warnings.push(Warning {
+                code: WarningCode::RecipientIsSelf,
+                message: format!(
+                    "the recipient {} is this wallet itself; only the fee leaves it",
+                    to.to_checksum(None)
+                ),
+            });
         }
         if self.request.dry_run {
             let shown = transaction_fields(
                 &quote.transaction,
                 &Transaction {
                     to,
-                    asset: NATIVE.to_owned(),
+                    asset: self.asset_key(),
                     amount,
-                    units,
+                    units: quote.units,
                     gas_limit: 0,
                     max_fee: 0,
                     tip: 0,
                     raw: String::new(),
                 },
+                quote.units,
             );
             return Ok(self.dry_run_response("new", &shown, nonce, Some(quote.reserve)));
         }
         let id = self.log.next_id();
         self.created = Some(id);
-        self.sign_and_log(id, quote.transaction)?;
+        self.sign_and_log(id, quote.transaction, quote.units)?;
         self.broadcast_and_wait(id, true, false)
     }
 
-    fn shortfall(&self, code: ErrorCode, missing: U256, reserve: U256, balance: U256) -> Failure {
+    /// The checks of the balances before a signature: the asset must cover
+    /// the amount, and the native coin the reserve.
+    fn check_funds(&self, quote: &Quote, pay: Pay) -> Result<(), Failure> {
         let native = self.native();
-        let missing_text = output::format_units(missing, crate::chains::NATIVE_DECIMALS);
-        let what = if code == ErrorCode::InsufficientFunds {
-            "the amount"
-        } else {
-            "the amount and the fee reserve"
+        match (quote.token_balance, pay) {
+            (Some(balance), Pay::Units(units)) if balance < units => {
+                return Err(self.shortfall(
+                    ErrorCode::InsufficientFunds,
+                    &self.asset,
+                    units - balance,
+                    quote.reserve,
+                    balance,
+                    "the amount",
+                ));
+            }
+            (Some(balance), Pay::All) if balance.is_zero() => {
+                return Err(self.shortfall(
+                    ErrorCode::InsufficientFunds,
+                    &self.asset,
+                    U256::from(1),
+                    quote.reserve,
+                    balance,
+                    "the smallest amount",
+                ));
+            }
+            _ => {}
+        }
+        let Some(missing) = self.native_missing(quote, pay) else {
+            return Ok(());
         };
+        let (code, what) = match (self.contract(), pay) {
+            (Some(_), _) => (ErrorCode::InsufficientGas, "the fee reserve"),
+            (None, Pay::Units(units)) if quote.balance < units => {
+                (ErrorCode::InsufficientFunds, "the amount")
+            }
+            (None, Pay::Units(_)) => (ErrorCode::InsufficientGas, "the amount and the fee reserve"),
+            (None, Pay::All) => (
+                ErrorCode::InsufficientGas,
+                "the fee reserve and one smallest unit",
+            ),
+        };
+        Err(self.shortfall(code, &native, missing, quote.reserve, quote.balance, what))
+    }
+
+    fn tokens_left_behind(&self, tokens: &[(Asset, U256)]) -> Failure {
+        let listed: Vec<String> = tokens
+            .iter()
+            .map(|(asset, units)| {
+                format!(
+                    "{} {}",
+                    output::format_units(*units, asset.decimals()),
+                    self.name_of(asset)
+                )
+            })
+            .collect();
+        let mut failure = Failure::new(
+            ErrorCode::TokensLeftBehind,
+            format!(
+                "the wallet still holds {}; without the native coin it cannot move them",
+                listed.join(", ")
+            ),
+            "send the tokens first, or pass --confirm leave-tokens",
+        );
+        failure.details.insert(
+            "tokens".to_owned(),
+            json!(
+                tokens
+                    .iter()
+                    .map(|(asset, units)| asset.amount(*units))
+                    .collect::<Vec<_>>()
+            ),
+        );
+        failure
+    }
+
+    fn shortfall(
+        &self,
+        code: ErrorCode,
+        asset: &Asset,
+        missing: U256,
+        reserve: U256,
+        balance: U256,
+        what: &str,
+    ) -> Failure {
+        let name = self.name_of(asset);
         let mut failure = Failure::new(
             code,
             format!(
-                "the balance of {} {} is below {what}",
-                output::format_units(balance, crate::chains::NATIVE_DECIMALS),
-                self.symbol()
+                "the balance of {} {name} is below {what}",
+                output::format_units(balance, asset.decimals()),
             ),
             format!(
-                "send at least {missing_text} {} on {} to {}",
-                self.symbol(),
+                "send at least {} {name} on {} to {}",
+                output::format_units(missing, asset.decimals()),
                 self.chain.label(),
                 self.owner.to_checksum(None)
             ),
         );
         failure
             .details
-            .insert("missing".to_owned(), native.amount(missing));
+            .insert("missing".to_owned(), asset.amount(missing));
         failure
             .details
-            .insert("fee_reserve".to_owned(), native.amount(reserve));
+            .insert("fee_reserve".to_owned(), self.native().amount(reserve));
         failure
     }
 
     /// The numbers of one decision, all from one endpoint whose latest
     /// block is not older than the last block of the log; an endpoint that
-    /// lags behind it, or fails a request, is left for the next one.
-    fn quote(&mut self, nonce: u64, gas: Gas, units: U256) -> Result<Quote, Failure> {
+    /// lags behind it, or fails a request, is left for the next one. With
+    /// `check_tokens`, the balances of the known tokens of the chain too.
+    fn quote(
+        &mut self,
+        nonce: u64,
+        gas: Gas,
+        pay: Pay,
+        check_tokens: bool,
+    ) -> Result<Quote, Failure> {
         let mut tried = Vec::new();
         for index in 0..self.client.len() {
-            match self.quote_at(index, nonce, gas, units) {
+            match self.quote_at(index, nonce, gas, pay, check_tokens) {
                 Ok(quote) => return Ok(quote),
                 Err(Step::Next(more)) => tried.extend(more),
                 Err(Step::Stop(failure)) => return Err(failure),
@@ -855,7 +1129,55 @@ impl Call<'_> {
         }])
     }
 
-    fn quote_at(&mut self, index: usize, nonce: u64, gas: Gas, units: U256) -> Result<Quote, Step> {
+    /// The balance of the wallet in the token `contract` at endpoint
+    /// `index`; `None` when the contract refuses the call.
+    fn token_balance_at(&mut self, index: usize, contract: Address) -> Result<Option<U256>, Step> {
+        let params = json!([{
+            "to": contract.to_checksum(None),
+            "data": erc20::balance_of_data(self.owner),
+        }, "latest"]);
+        match self
+            .client
+            .call_at(index, "eth_call", params, rpc::parse_data)
+        {
+            Ok(answer) => Ok(erc20::first_word(&answer)),
+            Err(RpcError::Substantive { .. }) => Ok(None),
+            Err(error) => Err(self.step(index, error)),
+        }
+    }
+
+    /// The balances of the known tokens of the chain that are not zero.
+    /// A balance that cannot be read leaves the endpoint: the check is
+    /// never skipped.
+    fn tokens_left_at(&mut self, index: usize) -> Result<Vec<(Asset, U256)>, Step> {
+        let mut left = Vec::new();
+        for token in self.chain.tokens {
+            let asset = Asset::known(token);
+            let Asset::Token { contract, .. } = asset else {
+                continue;
+            };
+            match self.token_balance_at(index, contract)? {
+                Some(units) if units.is_zero() => {}
+                Some(units) => left.push((asset, units)),
+                None => {
+                    return Err(self.next(
+                        index,
+                        format!("the balance of {} could not be read", token.symbol),
+                    ));
+                }
+            }
+        }
+        Ok(left)
+    }
+
+    fn quote_at(
+        &mut self,
+        index: usize,
+        nonce: u64,
+        gas: Gas,
+        pay: Pay,
+        check_tokens: bool,
+    ) -> Result<Quote, Step> {
         let min_block = self.log.last_block().unwrap_or(0);
         let (number, base_fee) = self
             .client
@@ -903,21 +1225,62 @@ impl Call<'_> {
                 rpc::parse_quantity_u256,
             )
             .map_err(|error| self.step(index, error))?;
+        let contract = self.contract();
+        // The balance of the token matters to a new payment only.
+        let token_balance = match (contract, gas) {
+            (Some(contract), Gas::Estimate) => match self.token_balance_at(index, contract)? {
+                Some(units) => Some(units),
+                None => return Err(Step::Stop(cli::invalid_token(contract))),
+            },
+            _ => None,
+        };
+        let tokens_left = if check_tokens {
+            self.tokens_left_at(index)?
+        } else {
+            Vec::new()
+        };
+        // The units of a token payment; of the native coin, the value
+        // that the estimate and the reserve are computed with.
+        let units = match (pay, token_balance) {
+            (Pay::Units(units), _) => units,
+            (Pay::All, Some(token_balance)) => token_balance,
+            (Pay::All, None) => balance,
+        };
+        let to = self.request.to;
+        let (target, value, input) = match contract {
+            None => (to, units, Bytes::new()),
+            Some(contract) => (
+                contract,
+                U256::ZERO,
+                Bytes::from(erc20::transfer_data(to, units)),
+            ),
+        };
         let gas_limit = match gas {
             Gas::Given(limit) => limit,
             Gas::Estimate => {
-                // With a value above the balance the node refuses the
+                // With an amount above the balance the node refuses the
                 // estimate; it then serves only the shortfall.
-                let value = if balance >= units { units } else { U256::ZERO };
-                let params = json!([{
+                let (value, data) = match (contract, token_balance) {
+                    (None, _) if balance < value => (U256::ZERO, input.clone()),
+                    (Some(_), Some(held)) if held < units => {
+                        (value, Bytes::from(erc20::transfer_data(to, U256::ZERO)))
+                    }
+                    _ => (value, input.clone()),
+                };
+                let mut params = json!({
                     "from": self.owner_param(),
-                    "to": self.request.to.to_checksum(None),
+                    "to": target.to_checksum(None),
                     "value": format!("{value:#x}"),
-                }]);
-                match self
-                    .client
-                    .call_at(index, "eth_estimateGas", params, rpc::parse_quantity_u64)
-                {
+                });
+                if !data.is_empty() {
+                    params["data"] = json!(data.to_string());
+                }
+                match self.client.call_at(
+                    index,
+                    "eth_estimateGas",
+                    json!([params]),
+                    rpc::parse_quantity_u64,
+                ) {
                     Ok(limit) => limit,
                     // Not a revert: the estimate cannot serve, and the
                     // checks below need it.
@@ -944,24 +1307,39 @@ impl Call<'_> {
         let tip = u128::try_from(node_tip).map_err(|_| out_of_range(self))?;
         let (max_fee, signed_tip) =
             fees(base, tip, self.log.largest_fees(nonce)).ok_or_else(|| out_of_range(self))?;
-        let transaction = TxEip1559 {
+        let mut transaction = TxEip1559 {
             chain_id: self.chain.id,
             nonce,
             gas_limit,
             max_fee_per_gas: max_fee,
             max_priority_fee_per_gas: signed_tip,
-            to: TxKind::Call(self.request.to),
-            value: units,
+            to: TxKind::Call(target),
+            value,
+            input,
             ..TxEip1559::default()
         };
+        // For all of the native coin the reserve is computed with the
+        // whole balance as the value: the encoding of a smaller value is
+        // not longer, so the L1 fee of the signed transaction is covered.
         let reserve = self.reserve_at(index, &transaction)?;
+        let units = match (contract, pay) {
+            (None, Pay::All) => {
+                let units = balance.saturating_sub(reserve);
+                transaction.value = units;
+                units
+            }
+            _ => units,
+        };
         Ok(Quote {
             index,
             base_fee: base,
             node_tip: tip,
             balance,
+            token_balance,
+            units,
             transaction,
             reserve,
+            tokens_left,
         })
     }
 
@@ -1011,15 +1389,20 @@ impl Call<'_> {
             .ok_or_else(|| self.next(index, "the gas price oracle did not answer"))
     }
 
-    /// Signs `transaction` for record `id` and writes its `signed` event,
-    /// flushed to disk, before anything is sent.
-    fn sign_and_log(&mut self, id: u64, transaction: TxEip1559) -> Result<(), Failure> {
+    /// Signs `transaction`, which pays `units`, for record `id` and writes
+    /// its `signed` event, flushed to disk, before anything is sent.
+    fn sign_and_log(
+        &mut self,
+        id: u64,
+        transaction: TxEip1559,
+        units: U256,
+    ) -> Result<(), Failure> {
         let nonce = transaction.nonce;
         let fields = Transaction {
             to: self.request.to,
-            asset: NATIVE.to_owned(),
+            asset: self.asset_key(),
             amount: self.amount(),
-            units: transaction.value,
+            units,
             gas_limit: transaction.gas_limit,
             max_fee: transaction.max_fee_per_gas,
             tip: transaction.max_priority_fee_per_gas,
@@ -1136,7 +1519,10 @@ impl Call<'_> {
         loop {
             for (owner, hash) in self.log.unresolved_hashes(nonce) {
                 // A failed request does not end the wait.
-                if let Ok(Some((index, receipt))) = tx::find_receipt(&mut self.client, &hash) {
+                let payment = self.payment_of(owner);
+                if let Ok(Some((index, receipt))) =
+                    tx::find_receipt(&mut self.client, &hash, payment.as_ref())
+                {
                     return self.finish(id, owner, &hash, index, &receipt, spread, resumed);
                 }
             }
@@ -1168,31 +1554,58 @@ impl Call<'_> {
             // the next nonce.
             return self.unknown(id, spread, resumed);
         }
-        let native = self.native();
-        let units = passed
-            .signatures
-            .iter()
-            .find(|signature| signature.hash == hash)
-            .map_or(self.request.units, |signature| signature.transaction.units);
-        let fee = receipt.fee.map(|fee| native.amount(fee));
-        if !receipt.success {
-            let mut failure = Failure::new(
-                ErrorCode::TxFailed,
-                format!(
-                    "the transaction is in block {} but reverted; nothing was paid",
-                    receipt.block
+        let units = passed.units_of(hash);
+        let fee = receipt.fee.map(|fee| self.native().amount(fee));
+        let payment = self.payment_of(owner);
+        if let Some(kind) = receipt.failure(payment.as_ref()) {
+            let (message, hint) = match kind {
+                FailureKind::Reverted => (
+                    format!(
+                        "the transaction is in block {} but reverted; nothing was paid",
+                        receipt.block
+                    ),
+                    "check the recipient; a contract may refuse the payment",
                 ),
-                "check the recipient; a contract may refuse the payment",
-            );
+                FailureKind::NoTransferEvent => (
+                    format!(
+                        "the transaction is in block {}, but the token contract shows no \
+                         transfer from the wallet to the recipient; the payment is not done",
+                        receipt.block
+                    ),
+                    "check the token contract and the balance of the recipient before paying \
+                     another way",
+                ),
+            };
+            let mut failure = Failure::new(ErrorCode::TxFailed, message, hint);
             failure.details.insert("hash".to_owned(), json!(hash));
             failure
                 .details
-                .insert("failure".to_owned(), json!("reverted"));
+                .insert("failure".to_owned(), json!(kind.name()));
             failure
                 .details
                 .insert("fee".to_owned(), fee.unwrap_or(Value::Null));
             return Err(failure);
         }
+        // A token payment counts what its Transfer events moved.
+        let sent = match receipt.transferred.filter(|_| payment.is_some()) {
+            Some(moved) => {
+                if moved != units {
+                    self.warnings.push(Warning {
+                        code: WarningCode::AmountDiffers,
+                        message: format!(
+                            "the token contract moved {} {name} to {}, not the {} {name} asked \
+                             for; the payment is done, and a repeat would be a second one",
+                            output::format_units(moved, self.asset.decimals()),
+                            passed.to.to_checksum(None),
+                            output::format_units(units, self.asset.decimals()),
+                            name = self.name_of(&self.asset),
+                        ),
+                    });
+                }
+                moved
+            }
+            None => units,
+        };
         let confirmations = tx::confirmations(&mut self.client, index, receipt.block).unwrap_or(1);
         Ok(Response::success(json!({
             "hash": hash,
@@ -1203,7 +1616,7 @@ impl Call<'_> {
             "explorer": self.explorer(hash),
             "from": self.owner.to_checksum(None),
             "to": passed.to.to_checksum(None),
-            "sent": native.amount(units),
+            "sent": self.asset.amount(sent),
             "fee": fee,
             "nonce": passed.nonce,
             "resumed": resumed,
@@ -1250,7 +1663,7 @@ impl Call<'_> {
             "explorer": self.explorer(&last.hash),
             "from": self.owner.to_checksum(None),
             "to": record.to.to_checksum(None),
-            "sent": self.native().amount(last.transaction.units),
+            "sent": self.asset.amount(last.transaction.units),
             "fee": null,
             "nonce": record.nonce,
             "resumed": resumed,
@@ -1273,7 +1686,7 @@ impl Call<'_> {
         Response::success(json!({
             "dry_run": true,
             "action": action,
-            "sent": native.amount(transaction.units),
+            "sent": self.asset.amount(transaction.units),
             "fee_reserve": reserve.map(|reserve| native.amount(reserve)),
             "gas_limit": transaction.gas_limit,
             "max_fee": transaction.max_fee.to_string(),
@@ -1283,16 +1696,11 @@ impl Call<'_> {
     }
 }
 
-/// The units of the record's transactions, when it asked for a number.
-fn record_units(record: &Record) -> Option<U256> {
-    record.amount.parse().ok()
-}
-
-/// The fields of `unsigned` as the log keeps them, with the payment of
-/// `base`.
-fn transaction_fields(unsigned: &TxEip1559, base: &Transaction) -> Transaction {
+/// The fields of `unsigned`, which pays `units`, as the log keeps them,
+/// with the payment of `base`.
+fn transaction_fields(unsigned: &TxEip1559, base: &Transaction, units: U256) -> Transaction {
     Transaction {
-        units: unsigned.value,
+        units,
         gas_limit: unsigned.gas_limit,
         max_fee: unsigned.max_fee_per_gas,
         tip: unsigned.max_priority_fee_per_gas,
@@ -1300,16 +1708,26 @@ fn transaction_fields(unsigned: &TxEip1559, base: &Transaction) -> Transaction {
     }
 }
 
-/// The unsigned transaction that the log describes.
+/// The unsigned transaction that the log describes: a payment of the
+/// native coin, or a call of `transfer` of the token contract.
 fn unsigned_of(chain: &Chain, nonce: u64, transaction: &Transaction) -> TxEip1559 {
+    let (to, value, input) = match sends::token_contract(&transaction.asset) {
+        None => (transaction.to, transaction.units, Bytes::new()),
+        Some(contract) => (
+            contract,
+            U256::ZERO,
+            Bytes::from(erc20::transfer_data(transaction.to, transaction.units)),
+        ),
+    };
     TxEip1559 {
         chain_id: chain.id,
         nonce,
         gas_limit: transaction.gas_limit,
         max_fee_per_gas: transaction.max_fee,
         max_priority_fee_per_gas: transaction.tip,
-        to: TxKind::Call(transaction.to),
-        value: transaction.units,
+        to: TxKind::Call(to),
+        value,
+        input,
         ..TxEip1559::default()
     }
 }

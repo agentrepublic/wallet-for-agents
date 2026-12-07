@@ -14,6 +14,8 @@ pub const BALANCE_OF: [u8; 4] = [0x70, 0xa0, 0x82, 0x31];
 pub const DECIMALS: [u8; 4] = [0x31, 0x3c, 0xe5, 0x67];
 /// `symbol()`.
 pub const SYMBOL: [u8; 4] = [0x95, 0xd8, 0x9b, 0x41];
+/// `transfer(address,uint256)`.
+pub const TRANSFER: [u8; 4] = [0xa9, 0x05, 0x9c, 0xbb];
 
 /// An asset whose balance the wallet shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,6 +99,20 @@ impl From<RpcError> for TokenError {
     }
 }
 
+/// The call data of `transfer(to, units)`.
+pub fn transfer_data(to: Address, units: U256) -> Vec<u8> {
+    let mut data = TRANSFER.to_vec();
+    data.extend_from_slice(&[0u8; 12]);
+    data.extend_from_slice(to.as_slice());
+    data.extend_from_slice(&units.to_be_bytes::<32>());
+    data
+}
+
+/// The call data of `balanceOf(owner)`.
+pub fn balance_of_data(owner: Address) -> String {
+    call_data(BALANCE_OF, Some(owner))
+}
+
 fn call_data(selector: [u8; 4], argument: Option<Address>) -> String {
     let mut data = selector.to_vec();
     if let Some(address) = argument {
@@ -174,7 +190,7 @@ pub fn balance(client: &mut Client, owner: Address, asset: &Asset) -> Result<U25
 }
 
 /// The first 32-byte word of ABI-encoded data as a number.
-fn first_word(data: &[u8]) -> Option<U256> {
+pub fn first_word(data: &[u8]) -> Option<U256> {
     let word = data.get(..32)?;
     Some(U256::from_be_slice(word))
 }
@@ -209,9 +225,22 @@ mod tests {
             (BALANCE_OF, "balanceOf(address)"),
             (DECIMALS, "decimals()"),
             (SYMBOL, "symbol()"),
+            (TRANSFER, "transfer(address,uint256)"),
         ] {
             assert_eq!(selector, keccak256(signature)[..4], "{signature}");
         }
+    }
+
+    #[test]
+    fn transfer_data_is_the_selector_and_two_words() {
+        let to = Address::repeat_byte(0xab);
+        let data = transfer_data(to, U256::from(0x1234));
+        assert_eq!(data.len(), 4 + 32 + 32);
+        assert_eq!(data[..4], TRANSFER);
+        assert_eq!(data[4..16], [0u8; 12]);
+        assert_eq!(&data[16..36], to.as_slice());
+        assert_eq!(data[66..], [0x12, 0x34]);
+        assert!(data[36..66].iter().all(|byte| *byte == 0));
     }
 
     fn abi_string(text: &str) -> Vec<u8> {

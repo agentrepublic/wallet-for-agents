@@ -67,6 +67,7 @@ code_list! {
         SendRejected,
         TxFailed,
         LogUnreadable,
+        TokensLeftBehind,
     }
 }
 
@@ -78,6 +79,8 @@ code_list! {
         PreviousSendFinished,
         StatusUnknown,
         ReplacementUnaffordable,
+        RecipientIsSelf,
+        AmountDiffers,
     }
 }
 
@@ -104,7 +107,8 @@ impl ErrorCode {
             | ErrorCode::DuplicatePayment
             | ErrorCode::SendRejected
             | ErrorCode::TxFailed
-            | ErrorCode::LogUnreadable => false,
+            | ErrorCode::LogUnreadable
+            | ErrorCode::TokensLeftBehind => false,
             ErrorCode::RpcUnavailable
             | ErrorCode::Busy
             | ErrorCode::PreviousSendPending

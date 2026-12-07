@@ -22,6 +22,7 @@ use common::stub::{Reply, Request, Stub, closed_url};
 use common::{Call, Scratch, check_output, command, new_wallet, run_command};
 use serde_json::{Value, json};
 use wallet_for_agents::chains::{Chain, Network};
+use wallet_for_agents::cli::TokenChoice;
 use wallet_for_agents::{send, sends};
 
 /// The chain id of the test node.
@@ -150,9 +151,11 @@ impl Wallet {
             home: self.home.clone(),
             env_key: None,
             to: to.parse::<Address>().unwrap(),
-            units: U256::from(units),
+            token: TokenChoice::Native,
+            amount: send::Amount::Units(U256::from(units)),
             dry_run: false,
             confirm_duplicate: None,
+            confirm_leave_tokens: false,
             deadline: Instant::now() + Duration::from_secs(seconds),
         };
         let response = send::send(&request);
@@ -614,6 +617,8 @@ fn repeat_of_a_done_payment_is_refused_unless_confirmed_with_its_hash() {
     let call = wallet.send(&anvil.url, &to, "0.001", LONG, &["--confirm", &wrong]);
     assert_eq!(call.error()["code"], "DUPLICATE_PAYMENT");
     assert_eq!(wallet.events(), one);
+    // A case of another stop changes nothing; an unknown case is a usage
+    // error.
     let call = wallet.send(
         &anvil.url,
         &to,
@@ -621,6 +626,8 @@ fn repeat_of_a_done_payment_is_refused_unless_confirmed_with_its_hash() {
         LONG,
         &["--confirm", "leave-tokens"],
     );
+    assert_eq!(call.error()["code"], "DUPLICATE_PAYMENT");
+    let call = wallet.send(&anvil.url, &to, "0.001", LONG, &["--confirm", "leave-all"]);
     assert_eq!(call.error()["code"], "USAGE");
     assert_eq!(balance(&anvil, &to), MILLI);
     assert_eq!(wallet.events(), one);
@@ -2065,9 +2072,11 @@ fn request_debug_form_does_not_show_the_key() {
         home: PathBuf::from("/nowhere"),
         env_key: Some(DEV_KEY.into()),
         to: Address::ZERO,
-        units: U256::from(1),
+        token: TokenChoice::Native,
+        amount: send::Amount::Units(U256::from(1)),
         dry_run: true,
         confirm_duplicate: None,
+        confirm_leave_tokens: false,
         deadline: Instant::now(),
     };
     let text = format!("{request:?}");

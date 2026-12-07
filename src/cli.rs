@@ -19,7 +19,7 @@ use crate::output::{self, ErrorCode, Failure, Response, Warning, WarningCode};
 use crate::rpc::{Client, RpcError};
 use crate::send;
 use crate::sends;
-use crate::tx::{self, BudgetError, Status};
+use crate::tx::{self, BudgetError, Status, TokenPayment};
 
 const NAME: &str = "wallet-for-agents";
 
@@ -165,8 +165,8 @@ pub fn command() -> Command {
         .subcommand(
             Command::new("send")
                 .about(
-                    "Send the native coin. A repeat of the same command continues the same \
-                     payment and never pays twice",
+                    "Send the native coin or a token. A repeat of the same command continues \
+                     the same payment and never pays twice",
                 )
                 .arg(chain_arg(true))
                 .arg(
@@ -177,12 +177,25 @@ pub fn command() -> Command {
                         .help("The recipient: 0x and 40 hexadecimal digits"),
                 )
                 .arg(
+                    Arg::new("token")
+                        .long("token")
+                        .value_name("TOKEN")
+                        .help(
+                            "A known token symbol of the chain, or a token contract address; \
+                             without it, the native coin",
+                        ),
+                )
+                .arg(
                     Arg::new("amount")
                         .long("amount")
                         .value_name("AMOUNT")
                         .required(true)
                         .allow_hyphen_values(true)
-                        .help("The amount in units of the coin, such as 0.01"),
+                        .help(
+                            "The amount in units of the asset, such as 0.01, or all: the whole \
+                             balance of a token, or the balance of the native coin minus the \
+                             fee reserve",
+                        ),
                 )
                 .arg(
                     Arg::new("dry-run")
@@ -194,7 +207,10 @@ pub fn command() -> Command {
                     Arg::new("confirm")
                         .long("confirm")
                         .value_name("CASE")
-                        .help("Go on past a stop that the wallet asks to confirm: duplicate:<hash>"),
+                        .help(
+                            "Go on past a stop that the wallet asks to confirm: \
+                             duplicate:<hash> or leave-tokens",
+                        ),
                 )
                 .arg(rpc_arg())
                 .arg(timeout_arg()),
@@ -610,7 +626,7 @@ pub fn rpc_failure(chain: &Chain, error: RpcError) -> Failure {
     }
 }
 
-fn invalid_token(contract: Address) -> Failure {
+pub(crate) fn invalid_token(contract: Address) -> Failure {
     Failure::new(
         ErrorCode::InvalidToken,
         format!(
@@ -675,7 +691,7 @@ pub fn parse_amount(text: &str, decimals: u8) -> Option<U256> {
     (units > U256::ZERO).then_some(units)
 }
 
-fn invalid_amount(flag: &str, decimals: u8) -> Failure {
+pub(crate) fn invalid_amount(flag: &str, decimals: u8) -> Failure {
     Failure::new(
         ErrorCode::InvalidAmount,
         format!(
@@ -687,7 +703,8 @@ fn invalid_amount(flag: &str, decimals: u8) -> Failure {
 }
 
 /// What `--token` names before anything is read from the chain.
-enum TokenChoice {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TokenChoice {
     Native,
     Known(Asset),
     Contract(Address),
@@ -735,7 +752,11 @@ fn token_choice(chain: &Chain, text: Option<&String>) -> Result<TokenChoice, Fai
 
 /// The asset of a choice; a token given by its address is read from the
 /// contract.
-fn resolve(chain: &Chain, client: &mut Client, choice: &TokenChoice) -> Result<Asset, Failure> {
+pub(crate) fn resolve(
+    chain: &Chain,
+    client: &mut Client,
+    choice: &TokenChoice,
+) -> Result<Asset, Failure> {
     match choice {
         TokenChoice::Native => Ok(Asset::native(chain)),
         TokenChoice::Known(asset) => Ok(asset.clone()),
@@ -1081,6 +1102,10 @@ fn wait_response(
 /// The prefix of `--confirm` that allows a repeat of a done payment.
 const CONFIRM_DUPLICATE: &str = "duplicate:";
 
+/// The case of `--confirm` that allows sending all of the native coin
+/// while tokens are left.
+const CONFIRM_LEAVE_TOKENS: &str = "leave-tokens";
+
 fn send(matches: &ArgMatches) -> Response {
     match send_request(matches) {
         Ok(request) => send::send(&request),
@@ -1106,8 +1131,13 @@ fn send_request(matches: &ArgMatches) -> Result<send::Request, Failure> {
     };
     // A wallet key has the form of a hash. Passed by mistake, it must reach
     // neither a node nor the output.
+    let mut confirm_leave_tokens = false;
     let confirm_duplicate = match matches.get_one::<String>("confirm") {
         None => None,
+        Some(case) if case == CONFIRM_LEAVE_TOKENS => {
+            confirm_leave_tokens = true;
+            None
+        }
         Some(case) => {
             let hash = case.strip_prefix(CONFIRM_DUPLICATE).filter(|hash| {
                 hash.strip_prefix("0x").is_some_and(|digits| {
@@ -1117,7 +1147,7 @@ fn send_request(matches: &ArgMatches) -> Result<send::Request, Failure> {
             let Some(hash) = hash else {
                 return Err(Failure::new(
                     ErrorCode::Usage,
-                    "unknown --confirm case; the only case is duplicate:<hash>",
+                    "unknown --confirm case; the cases are duplicate:<hash> and leave-tokens",
                     format!("run: {NAME} send --help"),
                 ));
             };
@@ -1139,24 +1169,32 @@ fn send_request(matches: &ArgMatches) -> Result<send::Request, Failure> {
              checksum",
         )
     })?;
-    if text("amount") == "all" {
-        return Err(Failure::new(
-            ErrorCode::Usage,
-            "--amount all is not supported by this version",
-            "pass the amount as a number, such as 0.01",
-        ));
-    }
-    let units = parse_amount(text("amount"), chains::NATIVE_DECIMALS)
-        .ok_or_else(|| invalid_amount("--amount", chains::NATIVE_DECIMALS))?;
+    let token = token_choice(&network.chain, matches.get_one::<String>("token"))?;
+    // The decimals of a contract that the table does not know are read
+    // from the chain; its amount is parsed then.
+    let amount = match (text("amount"), &token) {
+        ("all", _) => send::Amount::All,
+        (number, TokenChoice::Contract(_)) => send::Amount::Number(number.to_owned()),
+        (number, TokenChoice::Native) => send::Amount::Units(
+            parse_amount(number, chains::NATIVE_DECIMALS)
+                .ok_or_else(|| invalid_amount("--amount", chains::NATIVE_DECIMALS))?,
+        ),
+        (number, TokenChoice::Known(asset)) => send::Amount::Units(
+            parse_amount(number, asset.decimals())
+                .ok_or_else(|| invalid_amount("--amount", asset.decimals()))?,
+        ),
+    };
     Ok(send::Request {
         table_endpoints: matches.get_one::<String>("rpc").is_none(),
         network,
         home,
         env_key,
         to,
-        units,
+        token,
+        amount,
         dry_run: matches.get_flag("dry-run"),
         confirm_duplicate,
+        confirm_leave_tokens,
         deadline: deadline(matches),
     })
 }
@@ -1198,14 +1236,23 @@ fn tx(matches: &ArgMatches) -> Response {
     }
     let hash = format!("0x{}", digits.to_ascii_lowercase());
     // A hash of the log of sends stands for its whole record: a
-    // replacement may be the one that went through.
-    let record = home
+    // replacement may be the one that went through. A token payment needs
+    // its Transfer event.
+    let found = home
         .as_deref()
-        .and_then(|home| sends::record_hashes(home, network.chain.id, &hash));
+        .and_then(|home| sends::find_record(home, network.chain.id, &hash));
+    let record = found.as_ref().map(|(owner, record)| LogRecord {
+        hashes: record.hashes().map(str::to_owned).collect(),
+        token: record.token_contract().map(|contract| TokenPayment {
+            contract,
+            from: *owner,
+            to: record.to,
+        }),
+    });
     transaction_of(
         &network,
         &hash,
-        record.as_deref(),
+        record.as_ref(),
         matches.get_flag("wait"),
         deadline(matches),
     )
@@ -1218,19 +1265,29 @@ pub fn transaction(network: &Network, hash: &str, wait: bool, deadline: Instant)
     transaction_of(network, hash, None, wait, deadline)
 }
 
-/// `tx` for `hash`; with `record`, the hashes of its record in the log of
-/// sends, the status of whichever of them is in a block, and `hash` as
+/// The record of a hash in the log of sends, as `tx` needs it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogRecord {
+    /// Every hash of the record, in the order they were signed.
+    pub hashes: Vec<String>,
+    /// The payment of a token, which needs its `Transfer` event.
+    pub token: Option<TokenPayment>,
+}
+
+/// `tx` for `hash`; with `record`, its record in the log of sends: the
+/// status of whichever of its hashes is in a block, and `hash` as
 /// `requested_hash`.
 pub fn transaction_of(
     network: &Network,
     hash: &str,
-    record: Option<&[String]>,
+    record: Option<&LogRecord>,
     wait: bool,
     deadline: Instant,
 ) -> Response {
     let chain = &network.chain;
     let mut client = network.client(deadline);
-    let hashes = record.map_or_else(|| vec![hash.to_owned()], <[String]>::to_vec);
+    let hashes = record.map_or_else(|| vec![hash.to_owned()], |record| record.hashes.clone());
+    let token = record.and_then(|record| record.token.as_ref());
     let answer = |shown: &str, status: &Status| {
         let mut response = tx_response(chain, shown, status);
         if record.is_some()
@@ -1243,7 +1300,7 @@ pub fn transaction_of(
     let mut answered = false;
     let mut last_error = None;
     loop {
-        match tx::status_of_any(&mut client, &hashes) {
+        match tx::status_of_any(&mut client, &hashes, token) {
             Ok((Status::Unknown, _)) => answered = true,
             Ok((status, shown)) => return answer(&shown, &status),
             Err(RpcError::Unavailable { tried }) => {
