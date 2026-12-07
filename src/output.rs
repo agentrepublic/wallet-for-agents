@@ -224,10 +224,24 @@ pub fn print(response: &Response) -> io::Result<()> {
     if PRINTED.swap(true, Ordering::SeqCst) {
         return Ok(());
     }
+    let text = envelope_line(response)?;
     let mut stdout = io::stdout().lock();
-    serde_json::to_writer(&mut stdout, &response.envelope())?;
-    stdout.write_all(b"\n")?;
+    stdout.write_all(text.as_bytes())?;
     stdout.flush()
+}
+
+/// The envelope of `response` as one line of JSON with its line feed.
+/// JSON allows U+2028 and U+2029 inside a string, but readers that split
+/// text into lines by Unicode rules take them for line breaks; they are
+/// written as the escapes `\u2028` and `\u2029`, which decode to the same
+/// characters.
+pub fn envelope_line(response: &Response) -> io::Result<String> {
+    let text = serde_json::to_string(&response.envelope())?;
+    let mut line = text
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
+    line.push('\n');
+    Ok(line)
 }
 
 /// Makes a panic produce an `INTERNAL` envelope when nothing was printed yet.
@@ -437,6 +451,21 @@ mod tests {
         let parsed: Value = serde_json::from_str(&printed).unwrap();
         assert_eq!(parsed["data"]["node_message"], json!(hostile));
         assert_eq!(parsed.as_object().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn line_separators_are_printed_as_escapes() {
+        let text = "a\u{2028}b\u{2029}c";
+        let response = Response::success(json!({ "node_message": text }));
+        let line = envelope_line(&response).unwrap();
+        assert!(
+            !line.contains('\u{2028}') && !line.contains('\u{2029}'),
+            "{line}"
+        );
+        assert!(line.contains("a\\u2028b\\u2029c"), "{line}");
+        assert_eq!(line.lines().count(), 1);
+        let parsed: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(parsed["data"]["node_message"], json!(text));
     }
 
     #[test]

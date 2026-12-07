@@ -162,6 +162,11 @@ fn check_envelope_and_exit_code(output: Output) -> Call {
         !line.contains('\n'),
         "stdout must hold exactly one line: {stdout:?}"
     );
+    // Readers that split text by Unicode rules break lines there too.
+    assert!(
+        !line.contains(['\u{2028}', '\u{2029}']),
+        "stdout must not hold a raw line or paragraph separator: {stdout:?}"
+    );
     let envelope: Value = serde_json::from_str(line)
         .unwrap_or_else(|error| panic!("stdout is not one JSON value ({error}): {stdout:?}"));
     check_envelope_shape(&envelope);

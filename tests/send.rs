@@ -2145,3 +2145,24 @@ fn receipt_of_another_transaction_does_not_settle_the_payment() {
         [(1, "signed".into()), (1, "accepted".into())]
     );
 }
+
+#[test]
+fn line_and_paragraph_separators_of_a_node_are_printed_as_escapes() {
+    let anvil = Anvil::start(CHAIN, &[]);
+    let wallet = Wallet::new("separators");
+    anvil.set_balance(&wallet.address, ETHER);
+    let text = "execution reverted: first\u{2028}second\u{2029}third";
+    let stub = proxy(&anvil.url, move |request| {
+        (request.method == "eth_estimateGas").then(|| Reply::Error(3, text.to_owned()))
+    });
+    let call = wallet.send(&stub.url(), &recipient(95), "0.001", LONG, &[]);
+    assert_eq!(call.error()["code"], "TRANSFER_WOULD_FAIL");
+    // The text reaches the answer whole, written with escapes.
+    assert_eq!(call.error()["details"]["reason"], text);
+    assert!(
+        call.stdout.contains("first\\u2028second\\u2029third"),
+        "{}",
+        call.stdout
+    );
+    assert!(!call.stdout.contains(['\u{2028}', '\u{2029}']));
+}
