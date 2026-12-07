@@ -539,7 +539,7 @@ mod tests {
     }
 
     #[test]
-    fn token_payment_counts_only_transfers_of_its_contract_to_its_recipient() {
+    fn token_payment_counts_only_transfers_of_its_contract_from_the_wallet_to_its_recipient() {
         let hash = format!("0x{}", "ef".repeat(32));
         let contract: Address = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
             .parse()
@@ -584,6 +584,7 @@ mod tests {
             paid(json!([
                 transfer(contract, wallet, recipient, 5),
                 transfer(other, wallet, recipient, 100),
+                transfer(contract, other, recipient, 100),
                 transfer(contract, recipient, wallet, 100),
                 transfer(contract, wallet, other, 100),
                 transfer(contract, wallet, recipient, 2),
@@ -591,6 +592,9 @@ mod tests {
             Some(U256::from(7))
         );
         assert_eq!(paid(json!([transfer(other, wallet, recipient, 5)])), None);
+        // A transfer of the token to the recipient from someone else is
+        // not a payment of the wallet.
+        assert_eq!(paid(json!([transfer(contract, other, recipient, 5)])), None);
         assert_eq!(paid(json!([])), None);
         let receipt = parse(json!([])).unwrap().unwrap();
         assert_eq!(
