@@ -709,7 +709,11 @@ fn refusal_from_an_endpoint_that_passed_the_payment_on_is_settled_by_its_receipt
         .as_str()
         .unwrap()
         .to_owned();
-    assert!(!receipt(&anvil, &hash).is_null());
+    // The node took the transaction; its block follows the answer.
+    assert!(
+        !anvil.mined_receipt(&hash).is_null(),
+        "the node has no receipt of {hash}"
+    );
 
     let second = wallet.send(&stub.url(), &to, "0.001", LONG, &[]);
     assert_eq!(second.error()["code"], "DUPLICATE_PAYMENT");
@@ -754,6 +758,11 @@ fn nonce_used_without_a_visible_receipt_stops_every_send_until_the_receipt_shows
         .as_str()
         .unwrap()
         .to_owned();
+    // The node took the transaction; its block follows the answer.
+    assert!(
+        !anvil.mined_receipt(&hash).is_null(),
+        "the node has no receipt of {hash}"
+    );
     assert_eq!(count(&anvil, &wallet.address, "latest"), 1);
 
     let log = wallet.log().display().to_string();

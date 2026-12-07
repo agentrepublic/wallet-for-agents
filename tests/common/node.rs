@@ -89,24 +89,34 @@ impl Anvil {
     }
 
     /// Sends a transaction with `eth_sendTransaction` and waits until its
-    /// block is visible; returns the hash. With automatic mining, `anvil`
-    /// answers before the new block shows in `eth_blockNumber`, so a call
-    /// right after it could still see the block before.
+    /// block is visible; returns the hash.
     pub fn send_transaction(&self, transaction: Value) -> String {
         let hash = self.submit(transaction);
+        assert!(
+            !self.mined_receipt(&hash).is_null(),
+            "the block of {hash} is not visible after 10 s"
+        );
+        hash
+    }
+
+    /// The receipt of `hash` once its block is visible, or `null` when it
+    /// is not within 10 s. With automatic mining, `anvil` answers a sent
+    /// transaction as soon as its pool holds it and mines the block in a
+    /// task of its own: a read right after the answer can find no receipt
+    /// yet, and the new block may not show in `eth_blockNumber` yet.
+    pub fn mined_receipt(&self, hash: &str) -> Value {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let receipt = self.call("eth_getTransactionReceipt", json!([hash]));
             if let Some(block) = receipt["blockNumber"].as_str() {
                 let block = u64::from_str_radix(block.trim_start_matches("0x"), 16).unwrap();
                 if self.block_number() >= block {
-                    return hash;
+                    return receipt;
                 }
             }
-            assert!(
-                Instant::now() < deadline,
-                "the block of {hash} is not visible after 10 s"
-            );
+            if Instant::now() >= deadline {
+                return Value::Null;
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
     }
