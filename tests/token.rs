@@ -409,6 +409,56 @@ fn token_with_a_holdback_is_paid_with_amount_differs() {
 }
 
 #[test]
+fn token_payment_that_reverts_fails_as_reverted() {
+    let wallet = Wallet::new("token-revert", "ethereum", 1);
+    let anvil = Anvil::start(1, &["--no-mining"]);
+    anvil.install_test_token(ETHEREUM_USDC, 6, "USDC", 0);
+    anvil.install_test_token(ETHEREUM_USDT, 6, "USDT", 0);
+    anvil.set_balance(&wallet.address, ETHER);
+    anvil.set_token_balance(ETHEREUM_USDC, &wallet.address, DOLLAR);
+    let to = recipient(22);
+
+    // Once the payment waits in the pool, the token balance of the wallet
+    // drops below the amount, and then a block takes the payment: the
+    // call of transfer reverts.
+    let call = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for _ in 0..80 {
+                std::thread::sleep(Duration::from_millis(250));
+                let pending = anvil.call(
+                    "eth_getTransactionCount",
+                    json!([wallet.address, "pending"]),
+                );
+                if quantity(&pending) == 1 {
+                    anvil.set_token_balance(ETHEREUM_USDC, &wallet.address, DOLLAR / 2);
+                    anvil.mine();
+                    return;
+                }
+            }
+        });
+        wallet.send(&anvil.url, &to, "1", LONG, &["--token", "USDC"])
+    });
+    let error = call.error();
+    assert_eq!(error["code"], "TX_FAILED");
+    assert_eq!(error["details"]["failure"], "reverted");
+    let hash = error["details"]["hash"].as_str().unwrap().to_owned();
+    assert_eq!(receipt(&anvil, &hash)["status"], "0x0");
+    assert_eq!(
+        wallet.events(),
+        [
+            (1, "signed".to_owned()),
+            (1, "accepted".to_owned()),
+            (1, "failed".to_owned())
+        ]
+    );
+    assert_eq!(anvil.token_balance(ETHEREUM_USDC, &to), 0);
+    // tx of the hash, with the log: failed, for the same reason.
+    let data = wallet.tx(&anvil.url, &hash).data().clone();
+    assert_eq!(data["status"], "failed");
+    assert_eq!(data["failure"], "reverted");
+}
+
+#[test]
 fn token_shortfall_is_counted_in_token_units() {
     let wallet = Wallet::new("token-short", "ethereum", 1);
     let anvil = ethereum(&wallet, 0, ETHER, DOLLAR);
