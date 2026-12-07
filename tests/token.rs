@@ -676,6 +676,44 @@ fn native_all_fails_when_a_token_balance_cannot_be_read() {
 }
 
 #[test]
+fn native_all_fails_when_a_token_balance_answer_is_empty_short_or_reverted() {
+    let wallet = Wallet::new("tokens-garbled", "ethereum", 1);
+    let anvil = ethereum(&wallet, 0, ETHER, 0);
+    let to = recipient(21);
+    // balanceOf of USDT answers with no data, with less than a word, or
+    // with a revert.
+    type Answer = fn() -> Reply;
+    let cases: [(&str, Answer); 3] = [
+        ("no data", || Reply::Result(json!("0x"))),
+        ("two bytes", || Reply::Result(json!("0x1234"))),
+        ("a revert", || {
+            Reply::Error(3, "execution reverted".to_owned())
+        }),
+    ];
+    for (shown, reply) in cases {
+        let usdt = ETHEREUM_USDT.to_lowercase();
+        let stub = proxy(&anvil.url, move |request| {
+            let to = request.params[0]["to"]
+                .as_str()
+                .unwrap_or_default()
+                .to_lowercase();
+            (request.method == "eth_call" && to == usdt).then(reply)
+        });
+
+        let call = wallet.send(&stub.url(), &to, "all", LONG, &[]);
+        let error = call.error();
+        assert_eq!(error["code"], "RPC_UNAVAILABLE", "{shown}");
+        assert_eq!(
+            error["details"]["tried"][0]["reason"], "the balance of USDT could not be read",
+            "{shown}"
+        );
+        assert_eq!(sends_received(&stub), 0, "{shown}");
+        assert!(wallet.lines().is_empty(), "{shown}");
+    }
+    assert_eq!(balance(&anvil, &to), 0);
+}
+
+#[test]
 fn recipient_that_is_the_token_contract_is_forbidden() {
     let wallet = Wallet::new("token-to-itself", "ethereum", 1);
     let anvil = ethereum(&wallet, 0, ETHER, 5 * DOLLAR);
