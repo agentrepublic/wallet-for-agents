@@ -912,6 +912,39 @@ fn log_and_recipient_of_a_token_given_by_address_are_checked_without_the_network
 }
 
 #[test]
+fn open_payment_of_a_token_given_by_address_blocks_another_payment_with_its_amount() {
+    let wallet = Wallet::new("other-token-pending", "ethereum", 1);
+    let anvil = other_token_node(&wallet);
+    let second_token = "0x1000000000000000000000000000000000000078";
+    anvil.install_test_token(second_token, 2, "TWO", 0);
+    let first = wallet.send(
+        &anvil.url,
+        &recipient(44),
+        "1.5",
+        SHORT,
+        &["--token", OTHER_TOKEN],
+    );
+    assert_eq!(first.data()["status"], "unknown");
+    let hash = first.data()["hash"].clone();
+
+    // The native coin, a token of the table and another token given by its
+    // address: the token of the open payment is known to none of them.
+    for extra in [&[][..], &["--token", "USDC"], &["--token", second_token]] {
+        let call = wallet.send(&anvil.url, &recipient(45), "0.01", SHORT, extra);
+        let error = call.error();
+        assert_eq!(error["code"], "PREVIOUS_SEND_PENDING", "{extra:?}");
+        assert_eq!(error["details"]["hash"], hash);
+        assert_eq!(
+            error["details"]["amount"],
+            json!({"symbol": "TUSD", "contract": OTHER_TOKEN, "decimals": 6,
+                   "amount": "1.5", "units": "1500000"}),
+            "{extra:?}"
+        );
+    }
+    assert_eq!(wallet.signed().len(), 1);
+}
+
+#[test]
 fn payment_to_the_wallet_itself_goes_with_a_warning() {
     let wallet = Wallet::new("to-itself", "ethereum", 1);
     let anvil = ethereum(&wallet, 0, ETHER, 5 * DOLLAR);

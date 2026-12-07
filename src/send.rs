@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use crate::chains::{Chain, FeeModel, GAS_PRICE_ORACLE, Network};
 use crate::cli::{self, TokenChoice};
-use crate::erc20::{self, Asset};
+use crate::erc20::{self, Asset, TokenError};
 use crate::keys::{self, WalletSigner};
 use crate::output::{self, ErrorCode, Failure, Response, Warning, WarningCode};
 use crate::rpc::{self, Broadcast, RpcError, Tried};
@@ -905,11 +905,31 @@ impl Call<'_> {
         Err(failure)
     }
 
-    fn pending_failure(&self, live: &Record) -> Failure {
+    /// The asset of `record`; a token that neither the table nor this call
+    /// knows is read from its contract. `None` when the contract no longer
+    /// answers its decimals.
+    fn read_asset_of(&mut self, record: &Record) -> Result<Option<Asset>, Failure> {
+        if let Some(asset) = self.asset_of(record) {
+            return Ok(Some(asset));
+        }
+        let Some(contract) = record.token_contract() else {
+            return Ok(None);
+        };
+        match erc20::read_token(&mut self.client, contract) {
+            Ok(asset) => Ok(Some(asset)),
+            Err(TokenError::Invalid) => Ok(None),
+            Err(TokenError::Rpc(error)) => Err(cli::rpc_failure(&self.chain, error)),
+        }
+    }
+
+    /// `PREVIOUS_SEND_PENDING` for `live`, the live record of another
+    /// payment, with its amount; or the failure to read its token.
+    fn pending_failure(&mut self, live: &Record) -> Failure {
         let hash = live.last().hash.clone();
-        let sent = self
-            .asset_of(live)
-            .map(|asset| asset.amount(live.last().transaction.units));
+        let sent = match self.read_asset_of(live) {
+            Ok(asset) => asset.map(|asset| asset.amount(live.last().transaction.units)),
+            Err(failure) => return failure,
+        };
         let mut failure = Failure::new(
             ErrorCode::PreviousSendPending,
             format!(
