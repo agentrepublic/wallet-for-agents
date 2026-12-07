@@ -409,6 +409,46 @@ fn token_with_a_holdback_is_paid_with_amount_differs() {
 }
 
 #[test]
+fn token_holdback_after_a_lost_answer_is_reported_by_the_repeat_and_by_tx() {
+    let wallet = Wallet::new("token-holdback-lost", "ethereum", 1);
+    let anvil = Anvil::start(1, &["--no-mining"]);
+    anvil.install_test_token(ETHEREUM_USDC, 6, "USDC", 0);
+    anvil.install_test_token(ETHEREUM_USDT, 6, "USDT", 0);
+    anvil.set_balance(&wallet.address, ETHER);
+    anvil.set_token_balance(ETHEREUM_USDC, &wallet.address, 10 * DOLLAR);
+    anvil.set_holdback(ETHEREUM_USDC, 10_000);
+    let to = recipient(23);
+
+    // No block while the first call waits: its answer has no outcome.
+    let first = wallet.send(&anvil.url, &to, "1", SHORT, &["--token", "USDC"]);
+    assert_eq!(first.data()["status"], "unknown");
+    let hash = first.data()["hash"].as_str().unwrap().to_owned();
+    anvil.mine();
+    assert_eq!(anvil.token_balance(ETHEREUM_USDC, &to), 990_000);
+
+    // The repeat finds the payment done, and the amount it moved.
+    let repeat = wallet.send(&anvil.url, &to, "1", LONG, &["--token", "USDC"]);
+    assert_eq!(repeat.error()["code"], "DUPLICATE_PAYMENT");
+    assert_eq!(
+        warning_codes(&repeat),
+        ["PREVIOUS_SEND_FINISHED", "AMOUNT_DIFFERS"]
+    );
+    assert!(warning(&repeat, "AMOUNT_DIFFERS").contains("moved 0.99 USDC"));
+    assert_eq!(wallet.events().last().unwrap().1, "confirmed");
+    assert_eq!(anvil.token_balance(ETHEREUM_USDC, &to), 990_000);
+
+    // tx of the hash, with the log, shows the same.
+    let shown = wallet.tx(&anvil.url, &hash);
+    let data = shown.data();
+    assert_eq!(data["status"], "confirmed");
+    assert_eq!(data["sent"]["units"], "990000");
+    assert_eq!(data["sent"]["amount"], "0.99");
+    assert_eq!(data["sent"]["symbol"], "USDC");
+    assert_eq!(warning_codes(&shown), ["AMOUNT_DIFFERS"]);
+    assert!(warning(&shown, "AMOUNT_DIFFERS").contains("moved 0.99 USDC"));
+}
+
+#[test]
 fn token_payment_that_reverts_fails_as_reverted() {
     let wallet = Wallet::new("token-revert", "ethereum", 1);
     let anvil = Anvil::start(1, &["--no-mining"]);

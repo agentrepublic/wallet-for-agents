@@ -1243,6 +1243,11 @@ fn tx(matches: &ArgMatches) -> Response {
         .and_then(|home| sends::find_record(home, network.chain.id, &hash));
     let record = found.as_ref().map(|(owner, record)| LogRecord {
         hashes: record.hashes().map(str::to_owned).collect(),
+        units: record
+            .signatures
+            .iter()
+            .map(|signature| signature.transaction.units)
+            .collect(),
         token: record.token_contract().map(|contract| TokenPayment {
             contract,
             from: *owner,
@@ -1270,6 +1275,8 @@ pub fn transaction(network: &Network, hash: &str, wait: bool, deadline: Instant)
 pub struct LogRecord {
     /// Every hash of the record, in the order they were signed.
     pub hashes: Vec<String>,
+    /// The units each transaction of `hashes` asked for, in the same order.
+    pub units: Vec<U256>,
     /// The payment of a token, which needs its `Transfer` event.
     pub token: Option<TokenPayment>,
 }
@@ -1301,8 +1308,14 @@ pub fn transaction_of(
     let mut last_error = None;
     loop {
         match tx::status_of_any(&mut client, &hashes, token) {
-            Ok((Status::Unknown, _)) => answered = true,
-            Ok((status, shown)) => return answer(&shown, &status),
+            Ok((Status::Unknown, _, _)) => answered = true,
+            Ok((status, shown, moved)) => {
+                let mut response = answer(&shown, &status);
+                if let (Some(record), Some(moved)) = (record, moved) {
+                    amount_differs(chain, record, &shown, moved, &mut response);
+                }
+                return response;
+            }
             Err(RpcError::Unavailable { tried }) => {
                 last_error = Some(RpcError::Unavailable { tried });
             }
@@ -1315,6 +1328,52 @@ pub fn transaction_of(
     match (answered, last_error) {
         (false, Some(error)) => Response::failure(rpc_failure(chain, error)),
         _ => answer(hash, &Status::Unknown),
+    }
+}
+
+/// For a token payment of the log that its transaction `shown` did, when
+/// its `Transfer` events moved another amount than `shown` asked for:
+/// `AMOUNT_DIFFERS`, and `sent` with the moved amount when the token is in
+/// the table of the chain.
+fn amount_differs(
+    chain: &Chain,
+    record: &LogRecord,
+    shown: &str,
+    moved: U256,
+    response: &mut Response,
+) {
+    let Some(token) = &record.token else {
+        return;
+    };
+    let Some(asked) = record
+        .hashes
+        .iter()
+        .position(|hash| hash == shown)
+        .and_then(|at| record.units.get(at))
+    else {
+        return;
+    };
+    if moved == *asked {
+        return;
+    }
+    let contract = token.contract.to_checksum(None);
+    let known = chain.token_by_contract(&contract).map(Asset::known);
+    let in_words = |units: U256| match &known {
+        Some(
+            asset @ Asset::Token {
+                symbol: Some(symbol),
+                ..
+            },
+        ) => format!("{} {symbol}", output::format_units(units, asset.decimals())),
+        _ => format!("{units} minimal units of the token {contract}"),
+    };
+    response.warnings.push(tx::amount_differs(
+        &in_words(moved),
+        &in_words(*asked),
+        token.to,
+    ));
+    if let (Some(asset), Ok(data)) = (&known, &mut response.result) {
+        data["sent"] = asset.amount(moved);
     }
 }
 

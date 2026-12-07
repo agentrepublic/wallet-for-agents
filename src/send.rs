@@ -621,13 +621,15 @@ impl Call<'_> {
             })
             .map(|record| record.id)
             .collect();
-        let event = match receipt.failure(self.payment_of(id).as_ref()) {
-            None => Event::Confirmed {
+        let done = receipt.failure(self.payment_of(id).as_ref()).is_none();
+        let event = if done {
+            Event::Confirmed {
                 block: receipt.block,
-            },
-            Some(_) => Event::Failed {
+            }
+        } else {
+            Event::Failed {
                 block: receipt.block,
-            },
+            }
         };
         self.append(Line {
             time: sends::now(),
@@ -638,6 +640,9 @@ impl Call<'_> {
         })?;
         if report {
             self.report_finished(id);
+            if done {
+                self.report_amount_differs(id, hash, receipt);
+            }
         }
         self.displace(nonce, Some(&others), report)
     }
@@ -698,6 +703,30 @@ impl Call<'_> {
             code: WarningCode::PreviousSendFinished,
             message,
         });
+    }
+
+    /// Adds `AMOUNT_DIFFERS` for record `id`, a token payment done by its
+    /// transaction `hash`, when its `Transfer` events moved another amount
+    /// than that transaction asked for.
+    fn report_amount_differs(&mut self, id: u64, hash: &str, receipt: &Receipt) {
+        let Some(record) = self.log.record(id) else {
+            return;
+        };
+        let Some(moved) = receipt
+            .transferred
+            .filter(|_| record.token_contract().is_some())
+        else {
+            return;
+        };
+        let asked = record.units_of(hash);
+        if moved != asked {
+            let warning = tx::amount_differs(
+                &self.sent_text(record, moved),
+                &self.sent_text(record, asked),
+                record.to,
+            );
+            self.warnings.push(warning);
+        }
     }
 
     /// The largest transaction count in `latest` among the endpoints that
@@ -1590,17 +1619,15 @@ impl Call<'_> {
         let sent = match receipt.transferred.filter(|_| payment.is_some()) {
             Some(moved) => {
                 if moved != units {
-                    self.warnings.push(Warning {
-                        code: WarningCode::AmountDiffers,
-                        message: format!(
-                            "the token contract moved {} {name} to {}, not the {} {name} asked \
-                             for; the payment is done, and a repeat would be a second one",
-                            output::format_units(moved, self.asset.decimals()),
-                            passed.to.to_checksum(None),
+                    let in_words = |units: U256| {
+                        format!(
+                            "{} {}",
                             output::format_units(units, self.asset.decimals()),
-                            name = self.name_of(&self.asset),
-                        ),
-                    });
+                            self.name_of(&self.asset)
+                        )
+                    };
+                    let warning = tx::amount_differs(&in_words(moved), &in_words(units), passed.to);
+                    self.warnings.push(warning);
                 }
                 moved
             }

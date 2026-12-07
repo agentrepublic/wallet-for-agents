@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 use crate::chains::{Chain, FeeModel, GAS_PRICE_ORACLE};
 use crate::erc20;
+use crate::output::{Warning, WarningCode};
 use crate::rpc::{self, Client, RpcError};
 
 /// The gas of one payment that the budget assumes.
@@ -363,32 +364,39 @@ pub fn confirmations(client: &mut Client, index: usize, block: u64) -> Result<u6
 /// The status of the first of `hashes` that has a receipt, and that hash;
 /// [`Status::Unknown`] with the first hash when none has one. For a payment
 /// of `token`, a successful receipt without its `Transfer` event is
-/// [`FailureKind::NoTransferEvent`]. An answer `null` from one endpoint is
-/// not final: the next one is asked. The confirmations are counted on the
-/// endpoint that showed the receipt.
+/// [`FailureKind::NoTransferEvent`], and a confirmed one comes with the
+/// amount its `Transfer` events moved. An answer `null` from one endpoint
+/// is not final: the next one is asked. The confirmations are counted on
+/// the endpoint that showed the receipt.
 pub fn status_of_any(
     client: &mut Client,
     hashes: &[String],
     token: Option<&TokenPayment>,
-) -> Result<(Status, String), RpcError> {
+) -> Result<(Status, String, Option<U256>), RpcError> {
     let mut answered = false;
     let mut last_error = None;
     for hash in hashes {
         match find_receipt(client, hash, token) {
             Ok(Some((index, receipt))) => {
                 let confirmations = confirmations(client, index, receipt.block)?;
-                let status = match receipt.failure(token) {
-                    None => Status::Confirmed {
-                        block: receipt.block,
-                        confirmations,
-                    },
-                    Some(failure) => Status::Failed {
-                        block: receipt.block,
-                        confirmations,
-                        failure,
-                    },
+                let (status, moved) = match receipt.failure(token) {
+                    None => (
+                        Status::Confirmed {
+                            block: receipt.block,
+                            confirmations,
+                        },
+                        receipt.transferred,
+                    ),
+                    Some(failure) => (
+                        Status::Failed {
+                            block: receipt.block,
+                            confirmations,
+                            failure,
+                        },
+                        None,
+                    ),
                 };
-                return Ok((status, hash.clone()));
+                return Ok((status, hash.clone(), moved));
             }
             Ok(None) => answered = true,
             Err(RpcError::Unavailable { tried }) => {
@@ -399,7 +407,11 @@ pub fn status_of_any(
     }
     match (answered, last_error) {
         (false, Some(error)) => Err(error),
-        _ => Ok((Status::Unknown, hashes.first().cloned().unwrap_or_default())),
+        _ => Ok((
+            Status::Unknown,
+            hashes.first().cloned().unwrap_or_default(),
+            None,
+        )),
     }
 }
 
@@ -407,7 +419,20 @@ pub fn status_of_any(
 /// `null` from one endpoint is not final: the next one is asked. The
 /// confirmations are counted on the endpoint that showed the receipt.
 pub fn status(client: &mut Client, hash: &str) -> Result<Status, RpcError> {
-    status_of_any(client, &[hash.to_owned()], None).map(|(status, _)| status)
+    status_of_any(client, &[hash.to_owned()], None).map(|(status, _, _)| status)
+}
+
+/// `AMOUNT_DIFFERS` for a done token payment to `to` whose `Transfer`
+/// events moved `moved` instead of the `asked` amount, both in words.
+pub fn amount_differs(moved: &str, asked: &str, to: Address) -> Warning {
+    Warning {
+        code: WarningCode::AmountDiffers,
+        message: format!(
+            "the token contract moved {moved} to {}, not the {asked} asked for; the payment is \
+             done, and a repeat would be a second one",
+            to.to_checksum(None)
+        ),
+    }
 }
 
 #[cfg(test)]

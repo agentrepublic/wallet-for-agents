@@ -667,6 +667,14 @@ fn key_is_never_printed_by_token_payments_and_payments_of_all() {
         calls.push(send(&["--token", "USDC", "--amount", "all"]));
         calls.push(send(&["--amount", "all", "--dry-run"]));
         calls.push(send(&["--amount", "all"]));
+        // tx of the payment with AMOUNT_DIFFERS, which the log knows.
+        let hash = calls[2].data()["hash"].as_str().unwrap().to_owned();
+        let mut tx = wallet("tx", &paying, variable);
+        tx.args([&hash, "--chain", "ethereum", "--rpc", &node.url]);
+        for name in PROXY_VARIABLES {
+            tx.env_remove(name);
+        }
+        calls.push(run_command(&mut tx));
         let codes: Vec<&str> = calls
             .iter()
             .map(|call| {
@@ -687,13 +695,15 @@ fn key_is_never_printed_by_token_payments_and_payments_of_all() {
                 "ok",
                 "ok",
                 "ok",
-                "ok"
+                "ok",
+                "AMOUNT_DIFFERS"
             ],
             "{digits}"
         );
         // Control: the answers carry the new fields.
         assert!(calls[4].stdout.contains("\"tokens\""));
         assert!(calls[3].stdout.contains("no_transfer_event"));
+        assert!(calls[9].stdout.contains("\"sent\""));
         for (number, call) in calls.iter().enumerate() {
             check_not_printed(call, &paying, digits, &format!("token call {number}"));
         }
