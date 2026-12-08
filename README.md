@@ -16,7 +16,7 @@ The wallet is one binary written in Rust. It needs no account and no API key: it
 
 ## Install the wallet
 
-No release has been published yet. The commands below name the first release candidate, `v0.1.0-rc.1`; until it appears on the [Releases](https://github.com/agentrepublic/wallet-for-agents/releases) page, there is nothing to download.
+The commands below install the release candidate `v0.1.0-rc.1` from the [Releases](https://github.com/agentrepublic/wallet-for-agents/releases) page.
 
 Each release has one binary per platform, the file `SHA256SUMS` and the attestation `wallet-for-agents.sigstore.json`, which shows that GitHub Actions built the binaries from this repository. Set `TARGET` to your platform: `x86_64-unknown-linux-musl` (Linux x64), `aarch64-unknown-linux-musl` (Linux arm64) or `aarch64-apple-darwin` (macOS on Apple silicon).
 
@@ -42,9 +42,10 @@ mv "wallet-for-agents-$TARGET" wallet-for-agents
 ./wallet-for-agents version
 ```
 
-- If the sum or the attestation check fails, stop: do not run the file.
+- If the sum check fails, or a `gh` that has the `attestation` commands runs `gh attestation verify` and exits with a non-zero code, stop: do not run the file.
 - On macOS, check the sum with `shasum -a 256 -c -` in place of `sha256sum -c -`.
-- The attestation check needs a recent [GitHub CLI](https://cli.github.com/) (`gh`); it does not need a GitHub login. Without `gh`, the sum still shows that the file is the one listed in `SHA256SUMS` of the release.
+- The attestation check needs the [GitHub CLI](https://cli.github.com/) (`gh`) with the `attestation` commands: they appeared in version 2.49.0, and this recipe was checked with 2.106.1. It needs no GitHub login. Check with `gh --version`: a fresh container has no `gh`, and the `gh` package of Ubuntu 24.04 is too old. Install a current `gh` from the link above. If you cannot, skip the `gh attestation verify` line: the sum still shows that the file is the one listed in `SHA256SUMS` of the release, but not who built it.
+- `gh attestation verify` can run for more than ten seconds and may print nothing when it succeeds: exit code 0 means that the check passed.
 - Move `wallet-for-agents` to a directory on your `PATH`. The examples below call it by that name.
 
 ## Read the answers
@@ -70,7 +71,7 @@ wallet-for-agents schema
 wallet-for-agents init
 ```
 
-`init` creates the key in the data directory, `$HOME/.wallet-for-agents` by default (`--home DIR` to choose another), and prints the address. A repeated `init` keeps the key and answers `"created": false`. With `WALLET_FOR_AGENTS_KEY` set to a private key (64 hexadecimal digits, with or without `0x`), the wallet uses that key and `init` creates no file.
+`init` creates the key in the data directory, `$HOME/.wallet-for-agents` by default (`--home DIR` to choose another), and prints the address. A repeated `init` keeps the key and answers `"created": false`. If the answer also has `"key_source": "file"` and you did not create that wallet in this task, it may belong to another agent on this machine: use your own directory with `--home DIR` in every command. With `WALLET_FOR_AGENTS_KEY` set to a private key (64 hexadecimal digits, with or without `0x`), the wallet uses that key and `init` creates no file.
 
 ```sh
 wallet-for-agents address
