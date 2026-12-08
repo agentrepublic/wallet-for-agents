@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use crate::chains::{Chain, FeeModel, GAS_PRICE_ORACLE, Network};
 use crate::cli::{self, TokenChoice};
-use crate::erc20::{self, Asset};
+use crate::erc20::{self, Asset, TokenError};
 use crate::keys::{self, WalletSigner};
 use crate::output::{self, ErrorCode, Failure, Response, Warning, WarningCode};
 use crate::rpc::{self, Broadcast, RpcError, Tried};
@@ -100,7 +100,9 @@ impl std::fmt::Debug for Request {
     }
 }
 
-/// Runs one `send`.
+/// Runs one `send`. The lock and the log come before anything is read
+/// from the chain: a token given by an address that the table does not
+/// know is read from its contract only after them.
 pub fn send(request: &Request) -> Response {
     let signer = match keys::signer(&request.home, request.env_key.clone()) {
         Ok(signer) => signer,
@@ -108,20 +110,46 @@ pub fn send(request: &Request) -> Response {
     };
     let owner = signer.address();
     let chain = request.network.chain;
+    let paths = Paths::new(&request.home, chain.id, owner);
     let mut client = request.network.client(request.deadline);
-    let (asset, want) = match payment(request, &mut client) {
-        Ok(payment) => payment,
+    // An asset that needs nothing from the chain is known, and its amount
+    // parsed, before the lock; a token given by an address is read from
+    // its contract after the lock and the log.
+    let early = match &request.token {
+        TokenChoice::Contract(contract) => Err(*contract),
+        TokenChoice::Native | TokenChoice::Known(_) => match payment(request, &mut client) {
+            Ok(payment) => Ok(payment),
+            Err(failure) => return Response::failure(failure),
+        },
+    };
+    let _lock = if request.dry_run {
+        None
+    } else {
+        match take_lock(&paths, owner, &chain, request.deadline) {
+            Ok(lock) => Some(lock),
+            Err(failure) => return Response::failure(failure),
+        }
+    };
+    let log = match read_log(&paths, owner, request.dry_run) {
+        Ok(log) => log,
         Err(failure) => return Response::failure(failure),
+    };
+    let (asset, want) = match early {
+        Ok(payment) => payment,
+        Err(contract) => match contract_payment(request, contract, &mut client, &log) {
+            Ok(payment) => payment,
+            Err(failure) => return Response::failure(failure),
+        },
     };
     let mut call = Call {
         request,
-        paths: Paths::new(&request.home, chain.id, owner),
+        paths,
         signer,
         owner,
         chain,
         asset,
         want,
-        log: Log::default(),
+        log,
         writer: None,
         client,
         warnings: Vec::new(),
@@ -132,15 +160,7 @@ pub fn send(request: &Request) -> Response {
     let result = call.run();
     let mut response = match result {
         Ok(response) => response,
-        Err(mut failure) => {
-            if let Some(hash) = &call.hash
-                && !failure.details.contains_key("hash")
-                && !failure.details.contains_key("hashes")
-            {
-                failure.details.insert("hash".to_owned(), json!(hash));
-            }
-            Response::failure(failure)
-        }
+        Err(failure) => Response::failure(with_hash(failure, call.hash.as_deref())),
     };
     let mut warnings = call.warnings;
     warnings.append(&mut response.warnings);
@@ -163,6 +183,141 @@ fn payment(request: &Request, client: &mut rpc::Client) -> Result<(Asset, Want),
         ),
     };
     Ok((asset, want))
+}
+
+/// The asset and the amount of a payment of the token `contract`, given by
+/// an address that the table does not know, once the lock is held and the
+/// log is read. Without an unresolved record in the log the call can only
+/// make a new record, so its recipient is checked before the contract is
+/// read. A failure to read the contract carries the hash of the live
+/// record of the same payment when the amount needs no decimals to compare.
+fn contract_payment(
+    request: &Request,
+    contract: Address,
+    client: &mut rpc::Client,
+    log: &Log,
+) -> Result<(Asset, Want), Failure> {
+    if log.unresolved().is_empty() {
+        check_recipient(request.to, Some(contract))?;
+    }
+    payment(request, client).map_err(|failure| {
+        let amount = match &request.amount {
+            Amount::All => Some(ALL.to_owned()),
+            Amount::Units(units) => Some(units.to_string()),
+            Amount::Number(_) => None,
+        };
+        let asset = contract.to_checksum(None);
+        let hash = amount.and_then(|amount| live_hash(log, request.to, &asset, &amount));
+        with_hash(failure, hash.as_deref())
+    })
+}
+
+/// The last hash of the live record of the payment of `amount` of `asset`
+/// to `to`, as the log keeps them.
+fn live_hash(log: &Log, to: Address, asset: &str, amount: &str) -> Option<String> {
+    log.live()
+        .filter(|live| live.same_payment(to, asset, amount))
+        .map(|live| live.last().hash.clone())
+}
+
+/// `failure` with `hash` in its details, unless it already names a hash.
+fn with_hash(mut failure: Failure, hash: Option<&str>) -> Failure {
+    if let Some(hash) = hash
+        && !failure.details.contains_key("hash")
+        && !failure.details.contains_key("hashes")
+    {
+        failure.details.insert("hash".to_owned(), json!(hash));
+    }
+    failure
+}
+
+/// The recipients that no new payment may go to: the zero address, and
+/// the contract of the token paid.
+fn check_recipient(to: Address, contract: Option<Address>) -> Result<(), Failure> {
+    if to == Address::ZERO {
+        return Err(Failure::new(
+            ErrorCode::ForbiddenRecipient,
+            "the recipient is the zero address; a payment there is lost",
+            "check the recipient address",
+        ));
+    }
+    if contract == Some(to) {
+        return Err(Failure::new(
+            ErrorCode::ForbiddenRecipient,
+            "the recipient is the contract of the token itself; tokens sent there are lost",
+            "check the recipient address",
+        ));
+    }
+    Ok(())
+}
+
+fn io_failure(paths: &Paths, action: &str, error: &std::io::Error) -> Failure {
+    Failure::new(
+        ErrorCode::IoError,
+        format!(
+            "cannot {action} the log of sends {}: {error}",
+            paths.log.display()
+        ),
+        "",
+    )
+}
+
+/// The lock of the log of `owner` on `chain`, waited for until `deadline`.
+fn take_lock(
+    paths: &Paths,
+    owner: Address,
+    chain: &Chain,
+    deadline: Instant,
+) -> Result<sends::Lock, Failure> {
+    sends::prepare(paths).map_err(|error| io_failure(paths, "prepare", &error))?;
+    sends::lock(paths, deadline).map_err(|error| match error {
+        sends::LockError::Busy => Failure::new(
+            ErrorCode::Busy,
+            format!(
+                "another send of {} on {} held the lock until the time of the call ran out",
+                owner.to_checksum(None),
+                chain.label()
+            ),
+            "repeat the command when the other send has finished",
+        ),
+        sends::LockError::Io(error) => io_failure(paths, "lock", &error),
+    })
+}
+
+/// Reads the log of `owner`. Unless this is a dry run, a torn last line is
+/// cut off: its transaction was never sent.
+fn read_log(paths: &Paths, owner: Address, dry_run: bool) -> Result<Log, Failure> {
+    let log = Log::read(&paths.log).map_err(|error| match error {
+        LogError::Io(error) => io_failure(paths, "read", &error),
+        LogError::Unreadable { line } => {
+            let mut failure = Failure::new(
+                ErrorCode::LogUnreadable,
+                format!(
+                    "line {line} of the log of sends {} cannot be read, or is newer than this \
+                     program; nothing was signed",
+                    paths.log.display()
+                ),
+                format!(
+                    "compare the recent transactions of {} in a block explorer with the \
+                     payments you meant to make; then move {} away and repeat. Without this \
+                     file the wallet cannot recognize earlier payments",
+                    owner.to_checksum(None),
+                    paths.log.display()
+                ),
+            );
+            failure
+                .details
+                .insert("file".to_owned(), json!(paths.log.display().to_string()));
+            failure
+        }
+    })?;
+    if log.torn && !dry_run {
+        // Its transaction was never sent: the line is cut before the next
+        // one is written.
+        sends::truncate(&paths.log, log.complete_len)
+            .map_err(|error| io_failure(paths, "repair", &error))?;
+    }
+    Ok(log)
 }
 
 /// What a payment asks for once its asset is known.
@@ -375,13 +530,9 @@ impl Call<'_> {
         })
     }
 
+    /// The call after the lock and the log: reconciliation, then the
+    /// payment.
     fn run(&mut self) -> Result<Response, Failure> {
-        let _lock = if self.request.dry_run {
-            None
-        } else {
-            Some(self.take_lock()?)
-        };
-        self.read_log()?;
         self.note_live_hash();
         let blocked = self.reconcile()?;
         self.note_live_hash();
@@ -400,76 +551,16 @@ impl Call<'_> {
     /// Keeps the last hash of the live record of the same payment for a
     /// failure: a call that found it has a hash to report.
     fn note_live_hash(&mut self) {
-        let amount = self.amount();
-        let asset = self.asset_key();
-        self.hash = self
-            .log
-            .live()
-            .filter(|live| live.same_payment(self.request.to, &asset, &amount))
-            .map(|live| live.last().hash.clone());
-    }
-
-    fn take_lock(&self) -> Result<sends::Lock, Failure> {
-        sends::prepare(&self.paths).map_err(|error| self.io_failure("prepare", &error))?;
-        sends::lock(&self.paths, self.request.deadline).map_err(|error| match error {
-            sends::LockError::Busy => Failure::new(
-                ErrorCode::Busy,
-                format!(
-                    "another send of {} on {} held the lock until the time of the call ran out",
-                    self.owner.to_checksum(None),
-                    self.chain.label()
-                ),
-                "repeat the command when the other send has finished",
-            ),
-            sends::LockError::Io(error) => self.io_failure("lock", &error),
-        })
+        self.hash = live_hash(
+            &self.log,
+            self.request.to,
+            &self.asset_key(),
+            &self.amount(),
+        );
     }
 
     fn io_failure(&self, action: &str, error: &std::io::Error) -> Failure {
-        Failure::new(
-            ErrorCode::IoError,
-            format!(
-                "cannot {action} the log of sends {}: {error}",
-                self.paths.log.display()
-            ),
-            "",
-        )
-    }
-
-    fn read_log(&mut self) -> Result<(), Failure> {
-        let log = Log::read(&self.paths.log).map_err(|error| match error {
-            LogError::Io(error) => self.io_failure("read", &error),
-            LogError::Unreadable { line } => {
-                let mut failure = Failure::new(
-                    ErrorCode::LogUnreadable,
-                    format!(
-                        "line {line} of the log of sends {} cannot be read, or is newer than \
-                         this program; nothing was signed",
-                        self.paths.log.display()
-                    ),
-                    format!(
-                        "compare the recent transactions of {} in a block explorer with the \
-                         payments you meant to make; then move {} away and repeat. Without this \
-                         file the wallet cannot recognize earlier payments",
-                        self.owner.to_checksum(None),
-                        self.paths.log.display()
-                    ),
-                );
-                failure.details.insert(
-                    "file".to_owned(),
-                    json!(self.paths.log.display().to_string()),
-                );
-                failure
-            }
-        })?;
-        if log.torn && !self.request.dry_run {
-            // Its transaction was never sent: the line is cut before the
-            // next one is written.
-            sends::truncate(&self.paths.log, log.complete_len)
-                .map_err(|error| self.io_failure("repair", &error))?;
-        }
-        self.log = log;
-        Ok(())
+        io_failure(&self.paths, action, error)
     }
 
     /// Appends `line` to the log, flushed to disk, unless this is a dry
@@ -814,11 +905,31 @@ impl Call<'_> {
         Err(failure)
     }
 
-    fn pending_failure(&self, live: &Record) -> Failure {
+    /// The asset of `record`; a token that neither the table nor this call
+    /// knows is read from its contract. `None` when the contract no longer
+    /// answers its decimals.
+    fn read_asset_of(&mut self, record: &Record) -> Result<Option<Asset>, Failure> {
+        if let Some(asset) = self.asset_of(record) {
+            return Ok(Some(asset));
+        }
+        let Some(contract) = record.token_contract() else {
+            return Ok(None);
+        };
+        match erc20::read_token(&mut self.client, contract) {
+            Ok(asset) => Ok(Some(asset)),
+            Err(TokenError::Invalid) => Ok(None),
+            Err(TokenError::Rpc(error)) => Err(cli::rpc_failure(&self.chain, error)),
+        }
+    }
+
+    /// `PREVIOUS_SEND_PENDING` for `live`, the live record of another
+    /// payment, with its amount; or the failure to read its token.
+    fn pending_failure(&mut self, live: &Record) -> Failure {
         let hash = live.last().hash.clone();
-        let sent = self
-            .asset_of(live)
-            .map(|asset| asset.amount(live.last().transaction.units));
+        let sent = match self.read_asset_of(live) {
+            Ok(asset) => asset.map(|asset| asset.amount(live.last().transaction.units)),
+            Err(failure) => return failure,
+        };
         let mut failure = Failure::new(
             ErrorCode::PreviousSendPending,
             format!(
@@ -925,20 +1036,7 @@ impl Call<'_> {
     fn new_record(&mut self) -> Result<Response, Failure> {
         let to = self.request.to;
         let amount = self.amount();
-        if to == Address::ZERO {
-            return Err(Failure::new(
-                ErrorCode::ForbiddenRecipient,
-                "the recipient is the zero address; a payment there is lost",
-                "check the recipient address",
-            ));
-        }
-        if self.contract() == Some(to) {
-            return Err(Failure::new(
-                ErrorCode::ForbiddenRecipient,
-                "the recipient is the contract of the token itself; tokens sent there are lost",
-                "check the recipient address",
-            ));
-        }
+        check_recipient(to, self.contract())?;
         if let Want::Units(units) = self.want
             && let Some((record, hash)) = self.log.last_payment(to, &self.asset_key(), &amount)
             && self.request.confirm_duplicate.as_deref() != Some(hash)

@@ -361,24 +361,65 @@ pub fn confirmations(client: &mut Client, index: usize, block: u64) -> Result<u6
     Ok(latest.saturating_sub(block).saturating_add(1).max(1))
 }
 
+/// The receipt of `hash` and its confirmations, both from the first
+/// endpoint in order that shows them. An answer `null` from one endpoint is
+/// not final, and an endpoint that shows the receipt but gives no usable
+/// latest block is left for the next one. `Ok(None)` when an endpoint
+/// answered `null` and none showed a receipt; when one showed it but no
+/// endpoint could count its confirmations, the call is unavailable.
+fn receipt_with_confirmations(
+    client: &mut Client,
+    hash: &str,
+    token: Option<&TokenPayment>,
+) -> Result<Option<(Receipt, u64)>, RpcError> {
+    let mut tried = Vec::new();
+    let mut answered_null = false;
+    let mut seen = false;
+    for index in 0..client.len() {
+        let found = client.call_at(index, "eth_getTransactionReceipt", json!([hash]), |value| {
+            parse_receipt(hash, value, token)
+        });
+        match found {
+            Ok(Some(receipt)) => match confirmations(client, index, receipt.block) {
+                Ok(count) => return Ok(Some((receipt, count))),
+                Err(RpcError::Unavailable { tried: more }) => {
+                    seen = true;
+                    tried.extend(more);
+                }
+                Err(error) => return Err(error),
+            },
+            Ok(None) => answered_null = true,
+            Err(RpcError::Unavailable { tried: more }) => tried.extend(more),
+            Err(error) => return Err(error),
+        }
+    }
+    if answered_null && !seen {
+        Ok(None)
+    } else {
+        Err(RpcError::Unavailable { tried })
+    }
+}
+
 /// The status of the first of `hashes` that has a receipt, and that hash;
-/// [`Status::Unknown`] with the first hash when none has one. For a payment
-/// of `token`, a successful receipt without its `Transfer` event is
-/// [`FailureKind::NoTransferEvent`], and a confirmed one comes with the
+/// [`Status::Unknown`] with the first hash when an endpoint answered
+/// `null` for every one of them. When no endpoint gave a usable answer
+/// for one of `hashes` and none has a receipt, the status is not known:
+/// that hash may be the one in a block, so the error is returned. For a
+/// payment of `token`, a successful receipt without its `Transfer` event
+/// is [`FailureKind::NoTransferEvent`], and a confirmed one comes with the
 /// amount its `Transfer` events moved. An answer `null` from one endpoint
 /// is not final: the next one is asked. The confirmations are counted on
-/// the endpoint that showed the receipt.
+/// the endpoint that showed the receipt; one that fails to count them is
+/// left for the next endpoint.
 pub fn status_of_any(
     client: &mut Client,
     hashes: &[String],
     token: Option<&TokenPayment>,
 ) -> Result<(Status, String, Option<U256>), RpcError> {
-    let mut answered = false;
     let mut last_error = None;
     for hash in hashes {
-        match find_receipt(client, hash, token) {
-            Ok(Some((index, receipt))) => {
-                let confirmations = confirmations(client, index, receipt.block)?;
+        match receipt_with_confirmations(client, hash, token) {
+            Ok(Some((receipt, confirmations))) => {
                 let (status, moved) = match receipt.failure(token) {
                     None => (
                         Status::Confirmed {
@@ -398,16 +439,16 @@ pub fn status_of_any(
                 };
                 return Ok((status, hash.clone(), moved));
             }
-            Ok(None) => answered = true,
+            Ok(None) => {}
             Err(RpcError::Unavailable { tried }) => {
                 last_error = Some(RpcError::Unavailable { tried });
             }
             Err(error) => return Err(error),
         }
     }
-    match (answered, last_error) {
-        (false, Some(error)) => Err(error),
-        _ => Ok((
+    match last_error {
+        Some(error) => Err(error),
+        None => Ok((
             Status::Unknown,
             hashes.first().cloned().unwrap_or_default(),
             None,
