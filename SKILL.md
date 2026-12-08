@@ -18,7 +18,7 @@ Every call prints one JSON object: `{"ok": true, "data": {...}, "warnings": [...
 
 ## Run the payment cycle
 
-1. **Create the wallet.** `wallet-for-agents init`. It prints `address` and `home`, the data directory.
+1. **Create the wallet.** `wallet-for-agents init`. It prints `address` and `home`, the data directory. If the answer has `"created": false` and `"key_source": "file"`, the wallet was there before you: unless it is yours from this same task, do not use it. Create your own with `--home DIR` and pass the same `--home DIR` to every command.
 2. **Keep the key until the end.** Before you ask anyone for money, make sure the data directory survives your session: it holds the key, and without the key the money is lost. If it cannot survive, plan to send the remainder back before you exit.
 3. **Ask the recipient which chain and token they accept.** An address is valid on every EVM chain, so a wrong chain is not detected, and the recipient may never see money sent on a chain they do not use.
 4. **Tell the payer what to send.** `wallet-for-agents address --chain base` (use the chain from step 3). Ask for the payment amount in the token plus `data.gas_budget` in ETH, to `data.address`, on that chain. `data.accepts` lists the token contracts.
