@@ -1,5 +1,3 @@
-> **Pre-release. Do not put real money in this wallet yet.**
-
 # wallet-for-agents: a crypto wallet CLI for autonomous AI agents
 
 `wallet-for-agents` is a self-custodial command-line wallet for autonomous AI agents: an agent gets paid, pays and sends the rest back in USDC or ETH on Ethereum, Arbitrum, Base or another EVM chain, and every call prints one JSON object.
@@ -16,7 +14,7 @@ The wallet is one binary written in Rust. It needs no account and no API key: it
 
 ## Install the wallet
 
-The commands below install the release candidate `v0.1.0-rc.1` from the [Releases](https://github.com/agentrepublic/wallet-for-agents/releases) page.
+The commands below install the release `v0.1.0` from the [Releases](https://github.com/agentrepublic/wallet-for-agents/releases) page.
 
 Each release has one binary per platform, the file `SHA256SUMS` and the attestation `wallet-for-agents.sigstore.json`, which shows that GitHub Actions built the binaries from this repository. Set `TARGET` to your platform: `x86_64-unknown-linux-musl` (Linux x64), `aarch64-unknown-linux-musl` (Linux arm64) or `aarch64-apple-darwin` (macOS on Apple silicon).
 
@@ -29,7 +27,7 @@ apt-get update && apt-get install -y curl ca-certificates
 Then download and check the release:
 
 ```sh
-VERSION=v0.1.0-rc.1
+VERSION=v0.1.0
 TARGET=x86_64-unknown-linux-musl
 URL=https://github.com/agentrepublic/wallet-for-agents/releases/download/$VERSION
 curl -fsSLO "$URL/wallet-for-agents-$TARGET"
