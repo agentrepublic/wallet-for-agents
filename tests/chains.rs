@@ -12,7 +12,10 @@ use common::node::{
     self as node, Anvil, DEV_ACCOUNT, L1_FEE_UPPER_BOUND, OPERATOR_FEE, abi_string, bytes32, word,
 };
 use common::stub::{Reply, Stub, closed_url};
-use common::{Call, Scratch, check_output, command, new_wallet, run_command, run_in};
+use common::{
+    Call, REPEATED_KEYS, RepeatedKey, Scratch, check_output, command, new_wallet, run_command,
+    run_in,
+};
 use serde_json::{Value, json};
 
 const ETHEREUM_USDC: &str = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48";
@@ -762,7 +765,7 @@ fn a_node_that_repeats_the_rpc_url_does_not_bring_its_key_to_the_output() {
         );
         assert!(
             call.stdout
-                .contains("was refused; see http://<hidden>@127.0.0.1<hidden>"),
+                .contains("JSON-RPC error -32000: the message of the node is not shown"),
             "{args:?}: {}",
             call.stdout
         );
@@ -777,6 +780,53 @@ fn a_node_that_repeats_the_rpc_url_does_not_bring_its_key_to_the_output() {
             call.stderr
         );
     }
+}
+
+#[test]
+fn an_access_key_that_a_node_repeats_apart_from_the_url_never_reaches_the_output() {
+    let scratch = Scratch::new("node-repeats-key");
+    let (home, _) = new_wallet(&scratch);
+    let hash = format!("0x{}", "ab".repeat(32));
+    let mut leaks = Vec::new();
+    for case in &REPEATED_KEYS {
+        // Control: the text of the node carries the key.
+        assert!(RepeatedKey::is_in(case.text), "{}", case.name);
+        // Code 3 marks a revert.
+        for code in [-32000, 3] {
+            let refusing = Stub::chain(1, move |_| Reply::Error(code, case.text.to_owned()));
+            // This one refuses the check of its chain id already.
+            let refusing_all = Stub::start(move |_| Reply::Error(code, case.text.to_owned()));
+            for stub in [&refusing, &refusing_all] {
+                let url = case.url(&stub.url());
+                for (args, error_code) in [
+                    (vec!["balance"], Some("RPC_UNAVAILABLE")),
+                    (vec!["tx", &hash], Some("RPC_UNAVAILABLE")),
+                    (vec!["address"], None),
+                ] {
+                    let mut args = args;
+                    args.extend(["--chain", "ethereum", "--rpc", &url]);
+                    let before = stub.requests().len();
+                    let call = run_in(&home, &args);
+                    // The node was asked, so it did send the text.
+                    assert!(stub.requests().len() > before, "{}: {args:?}", case.name);
+                    if let Some(error_code) = error_code {
+                        let error = call.error();
+                        assert_eq!(error["code"], error_code, "{}: {args:?}", case.name);
+                        let reason = error["details"]["tried"][0]["reason"].as_str().unwrap();
+                        assert!(
+                            reason.starts_with(&format!("JSON-RPC error {code}: ")),
+                            "{}: {args:?}: {reason}",
+                            case.name
+                        );
+                    }
+                    if RepeatedKey::is_in(&call.stdout) || RepeatedKey::is_in(&call.stderr) {
+                        leaks.push(format!("{}: {}: {}", case.name, args[0], call.stdout));
+                    }
+                }
+            }
+        }
+    }
+    assert!(leaks.is_empty(), "{}", leaks.concat());
 }
 
 #[test]

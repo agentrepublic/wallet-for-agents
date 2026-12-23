@@ -260,3 +260,73 @@ fn check_codes_are_in_schema(envelope: &Value) {
         );
     }
 }
+
+/// An RPC URL with an access key, and a text in which the node repeats the
+/// key or a part of it apart from the URL.
+pub struct RepeatedKey {
+    pub name: &'static str,
+    /// The user part with its `@`, or nothing.
+    user: &'static str,
+    /// The path and the query.
+    target: &'static str,
+    pub text: &'static str,
+}
+
+impl RepeatedKey {
+    /// The URL of the endpoint at `base`, which is `http://<authority>/`.
+    pub fn url(&self, base: &str) -> String {
+        let authority = base.trim_start_matches("http://").trim_end_matches('/');
+        format!("http://{}{authority}{}", self.user, self.target)
+    }
+
+    /// Whether `output` holds the key or a part of it, in any case.
+    pub fn is_in(output: &str) -> bool {
+        output.to_ascii_lowercase().contains("k3yonly4")
+    }
+}
+
+/// The ways in which a node can repeat an access key.
+pub const REPEATED_KEYS: [RepeatedKey; 7] = [
+    RepeatedKey {
+        name: "the last segment of the path",
+        user: "",
+        target: "/v2/K3yOnly4T3st",
+        text: "invalid api key K3yOnly4T3st",
+    },
+    RepeatedKey {
+        name: "the path without its last slash",
+        user: "",
+        target: "/K3yOnly4T3st/",
+        text: "no such endpoint /K3yOnly4T3st",
+    },
+    RepeatedKey {
+        name: "the value of a parameter",
+        user: "",
+        target: "/?apikey=K3yOnly4T3st",
+        text: "invalid api key K3yOnly4T3st",
+    },
+    RepeatedKey {
+        name: "the password",
+        user: "user:K3yOnly4T3st@",
+        target: "/",
+        text: "bad password K3yOnly4T3st",
+    },
+    RepeatedKey {
+        name: "the key in another case",
+        user: "",
+        target: "/v2/K3yOnly4T3st",
+        text: "invalid api key k3yonly4t3st",
+    },
+    RepeatedKey {
+        name: "the key without its percent encoding",
+        user: "",
+        target: "/v2/K3y%4Fnly4T3st",
+        text: "invalid api key K3yOnly4T3st",
+    },
+    RepeatedKey {
+        name: "a part of the key",
+        user: "",
+        target: "/v2/K3yOnly4T3st",
+        text: "invalid api key K3yOnly4...",
+    },
+];

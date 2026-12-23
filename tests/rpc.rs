@@ -188,7 +188,7 @@ fn a_revert_outside_a_contract_call_moves_on_to_the_next_endpoint() {
 }
 
 #[test]
-fn a_revert_message_loses_the_endpoint_url_and_its_parts() {
+fn a_revert_message_from_an_endpoint_with_a_key_is_not_shown() {
     let key = "k3y0nly4t3st";
     let given = std::sync::Arc::new(std::sync::OnceLock::<String>::new());
     let stub = Stub::chain(1, {
@@ -217,7 +217,8 @@ fn a_revert_message_loses_the_endpoint_url_and_its_parts() {
     assert_eq!(
         answer,
         Err(RpcError::Substantive {
-            message: "execution reverted at http://127.0.0.1, path and query <hidden>?<hidden>"
+            message: "revert (the message of the node is not shown: it could repeat the \
+                      access key of the RPC URL)"
                 .to_owned()
         })
     );

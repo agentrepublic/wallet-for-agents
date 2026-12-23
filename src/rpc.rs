@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::output;
+use crate::{chains, output};
 
 /// The longest time one request may take.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -223,18 +223,12 @@ impl Client {
             Ok(Ok(Value::String(_))) => Broadcast::Accepted,
             Ok(Ok(_)) => Broadcast::Unknown("the answer is not a transaction hash".to_owned()),
             Ok(Err(error)) => {
-                let message = error
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let message = output::node_message(&output::hide_rpc_url(
-                    message,
-                    &self.endpoints[index].url,
-                ));
-                match classify_send_error(&message) {
+                let shown = shown_error(&error, &self.endpoints[index].url, &REFUSED_TEXTS);
+                let shown = output::node_message(&shown);
+                match classify_send_error(error_message(&error)) {
                     SendClass::Accepted => Broadcast::Accepted,
-                    SendClass::Refused => Broadcast::Refused(message),
-                    SendClass::Unknown => Broadcast::Unknown(message),
+                    SendClass::Refused => Broadcast::Refused(shown),
+                    SendClass::Unknown => Broadcast::Unknown(shown),
                 }
             }
             Err(reason) => Broadcast::Unknown(reason),
@@ -336,31 +330,74 @@ impl Client {
 /// Methods whose JSON-RPC error can be an answer about the request itself.
 const SUBSTANTIVE_METHODS: [&str; 2] = ["eth_call", "eth_estimateGas"];
 
+/// Texts of an answer about the request itself: missing funds or a revert.
+/// The first one found names the cause, and `send` looks for the first.
+const SUBSTANTIVE_TEXTS: [&str; 2] = ["insufficient funds", "revert"];
+
 /// The attempt that a JSON-RPC `error` object in answer to `method` stands
 /// for. Only a contract call or a gas estimate can be refused for a revert
 /// or missing funds; any other error moves on to the next endpoint. The
-/// message of the node loses the endpoint `url` and its parts that may
-/// carry an access key before it is cut to the length a response may hold.
+/// whole message of the node decides; what a response may hold of it is
+/// up to [`shown_error`].
 fn error_attempt<T>(method: &str, error: &Value, url: &str) -> Attempt<T> {
-    let code = error.get("code").and_then(Value::as_i64);
-    let message = error
-        .get("message")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let message = &output::hide_rpc_url(message, url);
-    let lower = message.to_ascii_lowercase();
     // Code 3 is the execution error of a reverted call (EIP-1474 and the
     // execution API); nodes that use another code still say "revert".
-    let refusal =
-        code == Some(3) || lower.contains("revert") || lower.contains("insufficient funds");
+    let refusal = error.get("code").and_then(Value::as_i64) == Some(3)
+        || first_text(error_message(error), &SUBSTANTIVE_TEXTS).is_some();
+    let shown = shown_error(error, url, &SUBSTANTIVE_TEXTS);
     if refusal && SUBSTANTIVE_METHODS.contains(&method) {
-        return Attempt::Substantive(output::node_message(message));
+        return Attempt::Substantive(output::node_message(&shown));
     }
-    let code = code.map_or_else(|| "without a code".to_owned(), |code| code.to_string());
     Attempt::Unusable(output::node_message(&format!(
-        "JSON-RPC error {code}: {message}"
+        "JSON-RPC error {}: {shown}",
+        error_code(error)
     )))
 }
+
+/// The message of a JSON-RPC `error` object, as the node sent it.
+fn error_message(error: &Value) -> &str {
+    error
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+}
+
+/// The code of a JSON-RPC `error` object, for a reason.
+fn error_code(error: &Value) -> String {
+    error
+        .get("code")
+        .and_then(Value::as_i64)
+        .map_or_else(|| "without a code".to_owned(), |code| code.to_string())
+}
+
+/// The first of `texts` that `message` contains, without case.
+fn first_text(message: &str, texts: &[&'static str]) -> Option<&'static str> {
+    let lower = message.to_ascii_lowercase();
+    texts.iter().copied().find(|text| lower.contains(text))
+}
+
+/// What a response may show of the message of `error` from the endpoint
+/// `url`.
+///
+/// When `url` can carry an access key, no word of the node is shown: it
+/// can repeat the key alone, in another case, decoded or cut, and no
+/// search for the parts of the URL finds all of these. The answer then
+/// names the first of `texts` that the message contains; these words are
+/// from this program. The endpoints of the table carry no key.
+fn shown_error(error: &Value, url: &str, texts: &[&'static str]) -> String {
+    let message = error_message(error);
+    if !output::rpc_url_can_hold_key(url) || chains::is_table_endpoint(url) {
+        return output::hide_rpc_url(message, url);
+    }
+    match first_text(message, texts) {
+        Some(text) => format!("{text} ({MESSAGE_NOT_SHOWN})"),
+        None => MESSAGE_NOT_SHOWN.to_owned(),
+    }
+}
+
+/// Stands for the message of a node that could repeat an access key.
+const MESSAGE_NOT_SHOWN: &str =
+    "the message of the node is not shown: it could repeat the access key of the RPC URL";
 
 /// What an endpoint did with a signed transaction.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -404,10 +441,9 @@ const REFUSED_TEXTS: [&str; 9] = [
 /// contains, without case. An unfamiliar text is unknown: a wrong guess
 /// that way costs a repeated command, the other way a payment made twice.
 pub fn classify_send_error(message: &str) -> SendClass {
-    let lower = message.to_ascii_lowercase();
-    if ACCEPTED_TEXTS.iter().any(|text| lower.contains(text)) {
+    if first_text(message, &ACCEPTED_TEXTS).is_some() {
         SendClass::Accepted
-    } else if REFUSED_TEXTS.iter().any(|text| lower.contains(text)) {
+    } else if first_text(message, &REFUSED_TEXTS).is_some() {
         SendClass::Refused
     } else {
         SendClass::Unknown
@@ -548,6 +584,49 @@ mod tests {
         ];
         for (text, class) in cases {
             assert_eq!(classify_send_error(text), class, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_message_of_a_node_is_shown_only_when_its_url_carries_no_key() {
+        let long = format!("{} Insufficient Funds, key", "x".repeat(400));
+        let error = json!({"code": -32000, "message": long});
+        for url in ["https://rpc.example.org", "https://rpc.example.org:8545/"] {
+            assert_eq!(shown_error(&error, url, &SUBSTANTIVE_TEXTS), long, "{url}");
+        }
+        // Every endpoint of the table, also one with a path.
+        let table: Vec<&str> = chains::CHAINS
+            .iter()
+            .flat_map(|chain| chain.rpc.iter().copied())
+            .collect();
+        assert!(table.iter().any(|url| output::rpc_url_can_hold_key(url)));
+        for url in table {
+            assert_eq!(shown_error(&error, url, &SUBSTANTIVE_TEXTS), long, "{url}");
+        }
+        // Any part of another URL can carry a key. The whole message is
+        // searched for the known texts, past the length of an answer.
+        for url in [
+            "https://rpc.example.org/key",
+            "https://rpc.example.org/?key",
+            "https://rpc.example.org/#key",
+            "https://key@rpc.example.org/",
+            "https://mainnet.base.org/key",
+        ] {
+            assert_eq!(
+                shown_error(&error, url, &SUBSTANTIVE_TEXTS),
+                format!("insufficient funds ({MESSAGE_NOT_SHOWN})"),
+                "{url}"
+            );
+            let unfamiliar = json!({"code": -32000, "message": "bad key"});
+            assert_eq!(
+                shown_error(&unfamiliar, url, &SUBSTANTIVE_TEXTS),
+                MESSAGE_NOT_SHOWN,
+                "{url}"
+            );
+        }
+        // The words of this program must not read as a cause.
+        for texts in [&ACCEPTED_TEXTS[..], &REFUSED_TEXTS, &SUBSTANTIVE_TEXTS] {
+            assert_eq!(first_text(MESSAGE_NOT_SHOWN, texts), None);
         }
     }
 

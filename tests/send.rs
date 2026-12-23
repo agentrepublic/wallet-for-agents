@@ -19,7 +19,9 @@ use std::time::{Duration, Instant};
 use alloy_primitives::{Address, U256};
 use common::node::{self, ANSWERING_CONTRACT, Anvil};
 use common::stub::{Reply, Request, Stub, closed_url};
-use common::{Call, Scratch, check_output, command, new_wallet, run_command};
+use common::{
+    Call, REPEATED_KEYS, RepeatedKey, Scratch, check_output, command, new_wallet, run_command,
+};
 use serde_json::{Value, json};
 use wallet_for_agents::chains::{Chain, Network};
 use wallet_for_agents::cli::TokenChoice;
@@ -2214,6 +2216,105 @@ fn receipt_of_another_transaction_does_not_settle_the_payment() {
         wallet.events(),
         [(1, "signed".into()), (1, "accepted".into())]
     );
+}
+
+/// The first line of `call` that shows an access key, for a failed test.
+fn key_shown(call: &Call) -> Option<String> {
+    [&call.stdout, &call.stderr]
+        .into_iter()
+        .find(|text| RepeatedKey::is_in(text))
+        .cloned()
+}
+
+#[test]
+fn an_access_key_that_a_node_repeats_never_reaches_the_answer_of_send_or_its_log() {
+    let anvil = Anvil::start(CHAIN, &[]);
+    let wallet = Wallet::new("send-repeats-key");
+    anvil.set_balance(&wallet.address, ETHER);
+    // (method that fails, code, words before the repeated key, error code,
+    // words of the cause that the answer still names)
+    let failures = [
+        (
+            "eth_getTransactionCount",
+            -32000,
+            "",
+            "RPC_UNAVAILABLE",
+            "-32000",
+        ),
+        (
+            "eth_estimateGas",
+            3,
+            "execution reverted: ",
+            "TRANSFER_WOULD_FAIL",
+            "revert",
+        ),
+        (
+            "eth_estimateGas",
+            -32000,
+            "Insufficient funds for gas: ",
+            "RPC_UNAVAILABLE",
+            "insufficient funds",
+        ),
+        (
+            SEND_RAW,
+            -32000,
+            "Insufficient funds for gas: ",
+            "SEND_REJECTED",
+            "insufficient funds",
+        ),
+    ];
+    let mut leaks = Vec::new();
+    for case in &REPEATED_KEYS {
+        for (method, code, words, error_code, cause) in failures {
+            let stub = proxy(&anvil.url, move |request| {
+                (request.method == method)
+                    .then(|| Reply::Error(code, format!("{words}{}", case.text)))
+            });
+            let url = case.url(&stub.url());
+            let call = wallet.send(&url, &recipient(96), "0.001", LONG, &[]);
+            assert_eq!(
+                call.error()["code"],
+                error_code,
+                "{}: {method}: {}",
+                case.name,
+                call.envelope
+            );
+            assert!(
+                call.stdout.to_ascii_lowercase().contains(cause),
+                "{}: {method}: {}",
+                case.name,
+                call.stdout
+            );
+            leaks.extend(key_shown(&call).map(|text| format!("{}: {method}: {text}", case.name)));
+        }
+    }
+    assert!(leaks.is_empty(), "{}", leaks.concat());
+    let log = fs::read_to_string(wallet.log()).unwrap();
+    // Control: the refused payments are in the log.
+    assert!(log.contains("rejected"), "{log}");
+    assert!(!RepeatedKey::is_in(&log), "{log}");
+}
+
+#[test]
+fn an_access_key_in_a_late_refusal_stays_out_of_the_warning_of_an_open_payment() {
+    let anvil = Anvil::start(CHAIN, &["--no-mining"]);
+    let wallet = Wallet::new("late-refusal-repeats-key");
+    anvil.set_balance(&wallet.address, ETHER);
+    let case = &REPEATED_KEYS[0];
+    let to = recipient(97);
+    let first = wallet.send(&relay(&anvil.url).url(), &to, "0.001", SHORT, &[]);
+    assert_eq!(first.data()["status"], "unknown");
+    let refuser = proxy(&anvil.url, move |request| {
+        (request.method == SEND_RAW)
+            .then(|| Reply::Error(-32000, format!("{REFUSAL}: {}", case.text)))
+    });
+    let second = wallet.send(&case.url(&refuser.url()), &to, "0.001", MEDIUM, &[]);
+    assert_eq!(second.data()["status"], "unknown");
+    assert!(sends_received(&refuser) > 0);
+    let text = warning(&second.envelope, "STATUS_UNKNOWN");
+    assert!(text.contains("refused by: http://127.0.0.1 ("), "{text}");
+    assert!(text.contains("insufficient funds"), "{text}");
+    assert_eq!(key_shown(&second), None);
 }
 
 #[test]
