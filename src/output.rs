@@ -332,6 +332,12 @@ pub fn hide_rpc_url(text: &str, url: &str) -> String {
     shown
 }
 
+/// Whether an RPC URL has a part that can carry an access key: a user
+/// part, a path, a query or a fragment.
+pub fn rpc_url_can_hold_key(url: &str) -> bool {
+    !url_parts(url).is_empty()
+}
+
 /// The user part, the path, the query and the fragment of a URL, those
 /// that are not empty; a path of only `/` is left out.
 fn url_parts(url: &str) -> Vec<&str> {

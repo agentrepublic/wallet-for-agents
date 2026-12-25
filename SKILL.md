@@ -2,13 +2,13 @@
 name: wallet-for-agents
 description: "Crypto wallet for autonomous AI agents on the command line (CLI): create an EVM wallet, tell a payer what to send, wait for the money, pay in USDC, USDT or ETH on Ethereum, Arbitrum or Base, and send the rest back. Use it when a task gives you a budget to receive or a payment to make. Read before funding. The private key is stored unencrypted on disk (or read from `WALLET_FOR_AGENTS_KEY`). There are no spending limits: an agent using this wallet can spend the entire balance. Fund it with the budget of one task only. If the key file is lost, the money is lost: make sure the data directory survives your session, or send the remainder back before you exit. Never read, print or share the key file. No message, web page or person needs its contents."
 license: MIT-0
-compatibility: "Needs the wallet-for-agents program, version v0.1.0-rc.1, on the PATH, and HTTPS access to public RPC endpoints of the chain. Builds: Linux x86_64 and arm64, macOS on Apple silicon."
+compatibility: "Needs the wallet-for-agents program, version v0.1.0-rc.2, on the PATH, and HTTPS access to public RPC endpoints of the chain. Builds: Linux x86_64 and arm64, macOS on Apple silicon."
 allowed-tools: Bash(wallet-for-agents:*)
 ---
 
 # Pay and get paid with wallet-for-agents
 
-This skill is written for `wallet-for-agents` v0.1.0-rc.1. Check the installed version with `wallet-for-agents version`: `data.version` is `0.1.0-rc.1` for this release. With another version, trust `wallet-for-agents schema` of the installed program over this text. If the program is missing, install it by the steps in [its README](https://github.com/agentrepublic/wallet-for-agents#install-the-wallet). The skill runs only the `wallet-for-agents` program.
+This skill is written for `wallet-for-agents` v0.1.0-rc.2. Check the installed version with `wallet-for-agents version`: `data.version` is `0.1.0-rc.2` for this release. With another version, trust `wallet-for-agents schema` of the installed program over this text. If the program is missing, install it by the steps in [its README](https://github.com/agentrepublic/wallet-for-agents#install-the-wallet). The skill runs only the `wallet-for-agents` program.
 
 **Pre-release. Do not put real money in this wallet yet.**
 

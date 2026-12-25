@@ -218,6 +218,12 @@ pub fn by_id(id: u64) -> Option<&'static Chain> {
     CHAINS.iter().find(|chain| chain.id == id)
 }
 
+/// Whether `url` is an RPC endpoint of the table. Those are public: no
+/// part of them is an access key.
+pub fn is_table_endpoint(url: &str) -> bool {
+    CHAINS.iter().any(|chain| chain.rpc.contains(&url))
+}
+
 /// What a `--chain` value names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChainArg {

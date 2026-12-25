@@ -9,7 +9,7 @@ use common::stub::{Reply, Stub, closed_url};
 use serde_json::{Value, json};
 use wallet_for_agents::chains::{self, Network};
 use wallet_for_agents::cli;
-use wallet_for_agents::rpc::{Client, RpcError};
+use wallet_for_agents::rpc::{Broadcast, Client, RpcError, SendClass};
 
 fn soon() -> Instant {
     Instant::now() + Duration::from_secs(60)
@@ -188,7 +188,7 @@ fn a_revert_outside_a_contract_call_moves_on_to_the_next_endpoint() {
 }
 
 #[test]
-fn a_revert_message_loses_the_endpoint_url_and_its_parts() {
+fn a_revert_message_from_an_endpoint_with_a_key_is_not_shown() {
     let key = "k3y0nly4t3st";
     let given = std::sync::Arc::new(std::sync::OnceLock::<String>::new());
     let stub = Stub::chain(1, {
@@ -217,9 +217,58 @@ fn a_revert_message_loses_the_endpoint_url_and_its_parts() {
     assert_eq!(
         answer,
         Err(RpcError::Substantive {
-            message: "execution reverted at http://127.0.0.1, path and query <hidden>?<hidden>"
+            message: "revert (the message of the node is not shown: it could repeat the \
+                      access key of the RPC URL)"
                 .to_owned()
         })
+    );
+}
+
+#[test]
+fn the_whole_message_decides_the_class_when_it_is_not_shown() {
+    let long = "x".repeat(400);
+    // (message of the node, class of the answer to a sent transaction)
+    let cases = [
+        ("already known".to_owned(), SendClass::Accepted),
+        (
+            "transaction already imported".to_owned(),
+            SendClass::Accepted,
+        ),
+        (format!("{long} already known"), SendClass::Accepted),
+        (format!("{long} insufficient funds"), SendClass::Refused),
+        ("invalid api key".to_owned(), SendClass::Unknown),
+    ];
+    for (message, expected) in cases {
+        let stub = Stub::chain(1, {
+            let message = message.clone();
+            move |request| match request.method.as_str() {
+                "eth_blockNumber" => Reply::Result(json!("0x7")),
+                _ => Reply::Error(-32000, message.clone()),
+            }
+        });
+        let url = format!("{}v2/k3y0nly4t3st", stub.url());
+        let mut client = Client::new(1, &[url], soon());
+        // Only an endpoint whose chain id was checked is sent anything.
+        assert_eq!(block_number(&mut client), Ok(json!("0x7")));
+        let class = match client.send_raw_at(0, "0x00") {
+            Broadcast::Accepted => SendClass::Accepted,
+            Broadcast::Refused(_) => SendClass::Refused,
+            Broadcast::Unknown(_) => SendClass::Unknown,
+        };
+        assert_eq!(class, expected, "{message}");
+    }
+
+    // A revert named past the length of an answer is still an answer
+    // about the call itself.
+    let stub = Stub::chain(1, move |_| {
+        Reply::Error(-32000, format!("{long} execution reverted"))
+    });
+    let url = format!("{}v2/k3y0nly4t3st", stub.url());
+    let mut client = Client::new(1, &[url], soon());
+    let answer = client.call("eth_call", json!([]), |value| Some(value.clone()));
+    assert!(
+        matches!(answer, Err(RpcError::Substantive { .. })),
+        "{answer:?}"
     );
 }
 
